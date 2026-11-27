@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::records::{AdCandidate, ImpressionClickRecord, ImpressionLogStore, RankingContext};
 
 const DENSE_USER_CATEGORY_LIMIT: usize = 2_000_000;
-const MODEL_SCHEMA_VERSION: u32 = 1;
+pub(crate) const MODEL_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_PYTHON_BIN: &str = "python3";
 const PYTHON_ENV_VAR: &str = "ADS_ML_PYTHON";
 const DEFAULT_TRAIN_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/pytorch/train_lr.py");
@@ -67,7 +67,7 @@ impl Default for TrainingConfig {
 }
 
 impl TrainingConfig {
-    fn validate(&self) -> io::Result<()> {
+    pub(crate) fn validate(&self) -> io::Result<()> {
         if !self.l2_penalty.is_finite() || self.l2_penalty <= 0.0 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -102,7 +102,7 @@ impl TrainingConfig {
     }
 }
 
-/// Diagnostics produced by a single PyTorch cold-training run.
+/// Diagnostics produced by a single cold-training run (`ParallelLbfgsTrainer` or `PyTorchTrainer`).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrainingSummary {
     pub impressions: u64,
@@ -142,7 +142,8 @@ struct WorkerRequest<'a> {
     config: TrainingConfig,
 }
 
-/// Compact pre-aggregated exact sufficient statistics payload for [`PyTorchTrainer::train_from_sufficient_stats`].
+/// Compact pre-aggregated exact sufficient statistics payload for [`crate::ParallelLbfgsTrainer`]
+/// and [`PyTorchTrainer`].
 #[derive(Serialize)]
 pub struct SufficientStatsPayload<'a> {
     pub user_vocab: &'a [&'a str],
@@ -159,19 +160,19 @@ struct WorkerResponse {
     error: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ModelArtifact {
-    schema_version: u32,
-    trainer: String,
-    torch_version: Option<String>,
-    intercept: f64,
-    same_category_weight: f64,
-    users: HashMap<String, f64>,
-    ad_categories: HashMap<String, f64>,
-    advertisers: HashMap<String, f64>,
-    campaigns: HashMap<String, f64>,
-    user_ad_categories: Vec<(String, String, f64)>,
-    summary: TrainingSummary,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ModelArtifact {
+    pub(crate) schema_version: u32,
+    pub(crate) trainer: String,
+    pub(crate) torch_version: Option<String>,
+    pub(crate) intercept: f64,
+    pub(crate) same_category_weight: f64,
+    pub(crate) users: HashMap<String, f64>,
+    pub(crate) ad_categories: HashMap<String, f64>,
+    pub(crate) advertisers: HashMap<String, f64>,
+    pub(crate) campaigns: HashMap<String, f64>,
+    pub(crate) user_ad_categories: Vec<(String, String, f64)>,
+    pub(crate) summary: TrainingSummary,
 }
 
 /// Persistent PyTorch training worker (`ml/pytorch/train_lr.py --serve-stdio`).
@@ -396,7 +397,7 @@ impl LogisticRegressionModel {
     /// Create an untrained neutral model that predicts 0.5 for every candidate.
     pub fn untrained() -> Self {
         Self {
-            trainer: "pytorch".to_owned(),
+            trainer: crate::lbfgs::PARALLEL_LBFGS_TRAINER_NAME.to_owned(),
             torch_version: None,
             intercept: 0.0,
             same_category_weight: 0.0,
@@ -464,57 +465,72 @@ impl LogisticRegressionModel {
         })
     }
 
-    /// Convenience one-shot helper that writes `records` to a temporary log store and cold-trains via PyTorch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        trainer: String,
+        torch_version: Option<String>,
+        intercept: f64,
+        same_category_weight: f64,
+        user_ids: HashMap<String, u32>,
+        user_weights: Vec<f64>,
+        ad_category_ids: HashMap<String, u32>,
+        ad_category_weights: Vec<f64>,
+        advertiser_ids: HashMap<String, u32>,
+        advertiser_weights: Vec<f64>,
+        campaign_ids: HashMap<String, u32>,
+        campaign_weights: Vec<f64>,
+        user_ad_category_ids: HashMap<(u32, u32), u32>,
+        user_ad_category_weights: Vec<f64>,
+        summary: TrainingSummary,
+    ) -> Self {
+        Self {
+            trainer,
+            torch_version,
+            intercept,
+            same_category_weight,
+            user_ids,
+            user_weights,
+            ad_category_ids,
+            ad_category_weights,
+            advertiser_ids,
+            advertiser_weights,
+            campaign_ids,
+            campaign_weights,
+            user_ad_category_ids,
+            user_ad_category_weights,
+            summary,
+        }
+    }
+
+    /// Convenience one-shot helper that cold-trains in-process via [`crate::ParallelLbfgsTrainer`].
     pub fn train_from_records<'a>(
         records: impl IntoIterator<Item = &'a ImpressionClickRecord>,
         config: TrainingConfig,
     ) -> io::Result<Self> {
-        config.validate()?;
-        let temp = tempfile::tempdir()?;
-        let store = ImpressionLogStore::new(temp.path());
-        let mut writer = store.create_day_writer(1)?;
-        let mut count = 0u64;
-        for record in records {
-            writer.write(record)?;
-            count += 1;
-        }
-        writer.finish()?;
-        if count == 0 {
-            return Ok(Self::untrained());
-        }
-        let mut trainer = PyTorchTrainer::spawn()?;
-        let model_out = temp.path().join("model.json");
-        trainer.train_from_days(&store, [1], &model_out, config)
+        let mut trainer = crate::lbfgs::ParallelLbfgsTrainer::new();
+        trainer.train_from_records(records, config)
     }
 
-    /// Convenience one-shot helper that cold-trains via PyTorch on specific logged day files on disk.
+    /// Convenience one-shot helper that cold-trains in-process via [`crate::ParallelLbfgsTrainer`]
+    /// on specific logged day files on disk.
     pub fn train_from_days(
         store: &ImpressionLogStore,
         days: impl IntoIterator<Item = usize>,
         config: TrainingConfig,
     ) -> io::Result<Self> {
-        config.validate()?;
-        let day_list: Vec<usize> = days.into_iter().collect();
-        if day_list.is_empty() {
-            return Ok(Self::untrained());
-        }
-        let temp = tempfile::tempdir()?;
-        let model_out = temp.path().join("model.json");
-        let mut trainer = PyTorchTrainer::spawn()?;
-        trainer.train_from_days(store, day_list, &model_out, config)
+        let mut trainer = crate::lbfgs::ParallelLbfgsTrainer::new();
+        trainer.train_from_days(store, days, None, config)
     }
 
-    /// Convenience one-shot helper that cold-trains via PyTorch on all logged days `1..=through_day` on disk.
+    /// Convenience one-shot helper that cold-trains in-process via [`crate::ParallelLbfgsTrainer`]
+    /// on all logged days `1..=through_day` on disk.
     pub fn train_from_log_store(
         store: &ImpressionLogStore,
         through_day: usize,
         config: TrainingConfig,
     ) -> io::Result<Self> {
-        if through_day == 0 {
-            config.validate()?;
-            return Ok(Self::untrained());
-        }
-        Self::train_from_days(store, 1..=through_day, config)
+        let mut trainer = crate::lbfgs::ParallelLbfgsTrainer::new();
+        trainer.train_from_log_store(store, through_day, None, config)
     }
 
     pub fn trainer(&self) -> &str {
@@ -836,7 +852,7 @@ mod tests {
     fn untrained_and_zero_click_models_behave_cleanly() {
         let untrained = LogisticRegressionModel::untrained();
         assert!(!untrained.is_trained());
-        assert_eq!(untrained.trainer(), "pytorch");
+        assert_eq!(untrained.trainer(), crate::PARALLEL_LBFGS_TRAINER_NAME);
         let ctx = RankingContext {
             user_id: "u1",
             organic_category_id: "cat-1",
@@ -858,8 +874,8 @@ mod tests {
             LogisticRegressionModel::train_from_records(&zero_clicks, TrainingConfig::default())
                 .unwrap();
         assert!(model.is_trained());
-        assert_eq!(model.trainer(), "pytorch");
-        assert!(model.torch_version().is_some());
+        assert_eq!(model.trainer(), crate::PARALLEL_LBFGS_TRAINER_NAME);
+        assert!(model.torch_version().is_none());
         assert!(model.summary().converged);
         let p1 = model.predict_ctr(&ctx, &ad);
         assert!(p1 > 0.0 && p1 < 0.5);

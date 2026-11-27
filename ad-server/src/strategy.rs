@@ -93,7 +93,7 @@ impl ScoringStrategy {
             ScoringStrategy::S1 => "Online UCB1 CTR",
             ScoringStrategy::S2 => "Empirical CTR",
             ScoringStrategy::S3 => "Empirical eCPM",
-            ScoringStrategy::ScoreR1 => "PyTorch Logistic Regression CTR (ads-ml)",
+            ScoringStrategy::ScoreR1 => "Parallel L-BFGS Logistic Regression CTR (ads-ml)",
             ScoringStrategy::ScoreXgb => "XGBoost GBDT CTR (ads-ml)",
         }
     }
@@ -114,7 +114,7 @@ impl ScoringStrategy {
                 "Expected revenue per impression (emp_ctr * cpc_cents) with cold-start priority"
             }
             ScoringStrategy::ScoreR1 => {
-                "Daily cold-trained PyTorch L2 logistic regression pCTR model over user/category/campaign features (ads-ml)"
+                "Daily cold-trained native multi-threaded Rust L-BFGS L2 logistic regression pCTR model over user/category/campaign features (ads-ml)"
             }
             ScoringStrategy::ScoreXgb => {
                 "Daily cold-trained XGBoost gradient-boosted decision tree pCTR model over leave-one-out Bayesian CTR & entity features (ads-ml)"
@@ -129,7 +129,7 @@ impl ScoringStrategy {
             ScoringStrategy::S1 => "score(i) = (clicks_i / imp_i) + 0.02 * sqrt(ln(T) / imp_i)",
             ScoringStrategy::S2 => "score(i) = clicks_i / imp_i",
             ScoringStrategy::S3 => "score(i) = (clicks_i / imp_i) * cpc_cents",
-            ScoringStrategy::ScoreR1 => "pCTR(u, i) = sigmoid(w_0 + w_u + w_cat + w_adv + w_camp + w_{u,cat}) via PyTorch LBFGS",
+            ScoringStrategy::ScoreR1 => "pCTR(u, i) = sigmoid(w_0 + w_u + w_cat + w_adv + w_camp + w_{u,cat}) via parallel Rust L-BFGS",
             ScoringStrategy::ScoreXgb => "pCTR(u, i) = sigmoid(base_margin + sum_t tree_t(x(u, i))) via XGBoost GBDT",
         }
     }

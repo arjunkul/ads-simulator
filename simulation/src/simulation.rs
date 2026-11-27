@@ -4,8 +4,8 @@
 //! timestamps for `pacing-1`, ad slot generation, and [`world_generator::UserActivityOracle`]),
 //! [`ad_server::AdServer`] (explicit 5-axis `Retrieval × Pacing × Bidding × Scoring × Ranking`
 //! strategy pipeline, including `Retrieve-V0`, `Pacing-1`, `bidding-autobid-v0`, and daily
-//! `Score-R1` PyTorch LR / `Score-XGB` XGBoost GBDT training via `ads-ml`), and balanced Schema v1
-//! report aggregation.
+//! `Score-R1` native parallel L-BFGS / `Score-XGB` XGBoost GBDT training via `ads-ml`), and
+//! balanced Schema v1 report aggregation.
 
 use std::{
     collections::HashMap,
@@ -26,7 +26,7 @@ use ad_server::{
     ScoringStrategy, StrategyProfile,
 };
 use ads_ml::{
-    AdCandidate, ImpressionClickRef, ImpressionLogStore, PreparedScorer, PyTorchTrainer,
+    AdCandidate, ImpressionClickRef, ImpressionLogStore, ParallelLbfgsTrainer, PreparedScorer,
     SufficientStatsPayload, TrainingConfig, XgboostTrainer, XgboostTrainingConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -416,43 +416,52 @@ fn map_campaigns<'a>(
 }
 
 enum DailyMlTrainer {
-    PyTorch(PyTorchTrainer),
+    ParallelLbfgs(ParallelLbfgsTrainer),
     Xgboost(XgboostTrainer),
 }
 
 impl DailyMlTrainer {
     fn spawn_for(scoring: ScoringStrategy) -> Result<Option<Self>, Error> {
         match scoring {
-            ScoringStrategy::ScoreR1 => Ok(Some(Self::PyTorch(PyTorchTrainer::spawn()?))),
+            ScoringStrategy::ScoreR1 => Ok(Some(Self::ParallelLbfgs(ParallelLbfgsTrainer::new()))),
             ScoringStrategy::ScoreXgb => Ok(Some(Self::Xgboost(XgboostTrainer::spawn()?))),
             _ => Ok(None),
         }
     }
 
+    fn needs_scratch_store(&self) -> bool {
+        matches!(self, Self::Xgboost(_))
+    }
+
     fn train_and_prepare(
         &mut self,
         payload: &SufficientStatsPayload<'_>,
-        stats_file: &Path,
-        model_out: &Path,
+        store: Option<&ImpressionLogStore>,
+        day: usize,
         user_refs: &[&str],
         cat_refs: &[&str],
         candidates: &[AdCandidate<'_>],
     ) -> Result<PreparedScorer, Error> {
         match self {
-            Self::PyTorch(pt) => {
-                let model = pt.train_from_sufficient_stats(
+            Self::ParallelLbfgs(lbfgs) => {
+                let model_out = store.map(|s| s.model_file_path(day));
+                let model = lbfgs.train_from_sufficient_stats(
                     payload,
-                    stats_file,
-                    model_out,
+                    model_out.as_deref(),
                     TrainingConfig::default(),
                 )?;
                 Ok(model.prepare_scorer(user_refs, cat_refs, candidates))
             }
             Self::Xgboost(xgb) => {
+                let store = store.ok_or_else(|| {
+                    Error::other("XGBoost trainer requires scratch directory for IPC")
+                })?;
+                let model_out = store.model_file_path(day);
+                let stats_file = store.root().join(format!("stats-day-{day:02}.json"));
                 let model = xgb.train_from_sufficient_stats(
                     payload,
-                    stats_file,
-                    model_out,
+                    &stats_file,
+                    &model_out,
                     XgboostTrainingConfig::default(),
                 )?;
                 Ok(model.prepare_scorer(user_refs, cat_refs, candidates))
@@ -461,8 +470,8 @@ impl DailyMlTrainer {
     }
 }
 
-/// Run the 30-day CPC simulation with default temporary ML log storage when an `ads-ml` scoring
-/// model (`Score-R1` or `Score-XGB`) is active.
+/// Run the 30-day CPC simulation with default ML training when an `ads-ml` scoring model
+/// (`Score-R1` native parallel L-BFGS or `Score-XGB` XGBoost GBDT) is active.
 pub fn run(marketplace: &Marketplace, config: Config) -> Result<Report<'_>, Error> {
     run_with_log_dir(marketplace, config, None)
 }
@@ -508,13 +517,17 @@ pub fn run_with_log_dir<'a>(
 
     let use_ml_scoring = config.scoring.is_ml_model();
     let write_daily_jsonl = impression_log_dir.is_some();
+    let mut trainer = DailyMlTrainer::spawn_for(config.scoring)?;
     let _temp_log_dir: Option<TempDir>;
     let log_store: Option<ImpressionLogStore> = if let Some(dir) = impression_log_dir {
         _temp_log_dir = None;
         let store = ImpressionLogStore::new(dir);
         store.clear()?;
         Some(store)
-    } else if use_ml_scoring {
+    } else if trainer
+        .as_ref()
+        .is_some_and(DailyMlTrainer::needs_scratch_store)
+    {
         let tmp = TempDir::new()?;
         let store = ImpressionLogStore::new(tmp.path());
         _temp_log_dir = Some(tmp);
@@ -523,8 +536,6 @@ pub fn run_with_log_dir<'a>(
         _temp_log_dir = None;
         None
     };
-
-    let mut trainer = DailyMlTrainer::spawn_for(config.scoring)?;
 
     // Pre-index users and campaigns for O(1) exact sufficient-statistics aggregation when
     // an offline-trained ads-ml scorer (Score-R1 or Score-XGB) is active, avoiding O(D^2)
@@ -654,9 +665,7 @@ pub fn run_with_log_dir<'a>(
         }
 
         if use_ml_scoring && day < DAYS {
-            if let (Some(store), Some(ml_trainer)) = (log_store.as_ref(), trainer.as_mut()) {
-                let model_out = store.model_file_path(day);
-                let stats_file = store.root().join(format!("stats-day-{day:02}.json"));
+            if let Some(ml_trainer) = trainer.as_mut() {
                 let user_refs: Vec<&str> = user_ids.iter().map(String::as_str).collect();
                 let cat_vocab_refs: Vec<&str> = ml_cat_vocab.iter().map(String::as_str).collect();
                 let adv_vocab_refs: Vec<&str> = ml_adv_vocab.iter().map(String::as_str).collect();
@@ -693,8 +702,8 @@ pub fn run_with_log_dir<'a>(
                     .collect();
                 let scorer = ml_trainer.train_and_prepare(
                     &payload,
-                    &stats_file,
-                    &model_out,
+                    log_store.as_ref(),
+                    day,
                     &user_refs,
                     &cat_refs,
                     &candidates,
@@ -1130,5 +1139,45 @@ mod tests {
             non_pref_v1.summary.activity.clicks > 0,
             "world-model-v1 should produce noisy clicks even when all served ads are outside preferred categories"
         );
+    }
+
+    #[test]
+    fn score_r1_runs_native_parallel_lbfgs_end_to_end_and_balances_ledgers() {
+        use super::run_with_log_dir;
+        use tempfile::TempDir;
+
+        let marketplace = generate_marketplace(42);
+        let log_dir = TempDir::new().unwrap();
+        let config = Config {
+            seed: 42,
+            campaign_budget_cents: Some(30_000),
+            cpc_cents: 100,
+            impressions: Some(30_000),
+            retrieval: RetrievalStrategy::RetrieveV0,
+            ranker: RankerStrategy::R3,
+            scoring: ScoringStrategy::ScoreR1,
+            pacing: PacingStrategy::P0,
+            bidding: BiddingStrategy::Basebid,
+            slate_size: 10,
+            ..Config::default()
+        };
+        let report_a = run_with_log_dir(&marketplace, config, Some(log_dir.path())).unwrap();
+        let report_b = run(&marketplace, config).unwrap();
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.strategy.scoring, ScoringStrategy::ScoreR1);
+        assert_eq!(report_a.summary.activity.impressions, 30_000);
+        assert!(report_a.summary.activity.clicks > 0);
+        assert_eq!(
+            report_a.summary.remaining_budget_cents + report_a.summary.activity.spend_cents,
+            report_a.summary.budget_cents
+        );
+
+        let model_day_29: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(log_dir.path().join("model-day-29.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(model_day_29["trainer"], ads_ml::PARALLEL_LBFGS_TRAINER_NAME);
+        assert_eq!(model_day_29["summary"]["converged"], true);
     }
 }
