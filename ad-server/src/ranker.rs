@@ -28,11 +28,14 @@ pub const R2_EPSILON: f64 = 0.10;
 /// Low-CTR-calibrated UCB1 exploration coefficient for Scoring S1.
 pub const R2_UCB_EXPLORATION_C: f64 = 0.02;
 
-/// Optional request-time ML scoring and bidding context passed from [`crate::AdServer`].
+/// Optional request-time ML scoring, bidding, and world-model slot-count context passed from [`crate::AdServer`].
 pub struct ServingContext<'a> {
     pub user_index: Option<usize>,
     pub ml_scorer: Option<&'a PreparedScorer>,
     pub bidding: BiddingStrategy,
+    /// Number of ads requested by the world model for this request.
+    /// When `Some(n)`, all scoring and ranking strategies produce at most `n` ads.
+    pub requested_ads: Option<usize>,
 }
 
 /// Supported ads-ranker (slate selection) strategies.
@@ -224,6 +227,23 @@ impl R1RandomBudgetedRanker {
     pub const fn new(slate_size: usize) -> Self {
         Self { slate_size }
     }
+
+    fn select_random(
+        limit: usize,
+        eligible_indices: &[usize],
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<usize> {
+        let count = limit.min(eligible_indices.len());
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut positions = index::sample(rng, eligible_indices.len(), count).into_vec();
+        positions.shuffle(rng);
+        positions
+            .into_iter()
+            .map(|pos| eligible_indices[pos])
+            .collect()
+    }
 }
 
 impl Default for R1RandomBudgetedRanker {
@@ -248,16 +268,19 @@ impl AdsRanker for R1RandomBudgetedRanker {
         _campaigns: &[CampaignState],
         rng: &mut ChaCha8Rng,
     ) -> Vec<usize> {
-        let count = self.slate_size.min(eligible_indices.len());
-        if count == 0 {
-            return Vec::new();
-        }
-        let mut positions = index::sample(rng, eligible_indices.len(), count).into_vec();
-        positions.shuffle(rng);
-        positions
-            .into_iter()
-            .map(|pos| eligible_indices[pos])
-            .collect()
+        Self::select_random(self.slate_size, eligible_indices, rng)
+    }
+
+    fn select_campaigns_with_context(
+        &self,
+        _user_id: &str,
+        eligible_indices: &[usize],
+        _campaigns: &[CampaignState],
+        ctx: &ServingContext<'_>,
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<usize> {
+        let target = ctx.requested_ads.unwrap_or(self.slate_size);
+        Self::select_random(target, eligible_indices, rng)
     }
 }
 
@@ -505,8 +528,9 @@ impl AdsRanker for R2OnlineCtrRanker {
         ctx: &ServingContext<'_>,
         rng: &mut ChaCha8Rng,
     ) -> Vec<usize> {
+        let target_ads = ctx.requested_ads.unwrap_or(self.slate_size);
         select_scored_slate(
-            self.slate_size,
+            target_ads,
             self.epsilon,
             self.exploration_c,
             self.scoring,
@@ -556,8 +580,9 @@ impl AdsRanker for R3GreedyTopKRanker {
         ctx: &ServingContext<'_>,
         rng: &mut ChaCha8Rng,
     ) -> Vec<usize> {
+        let target_ads = ctx.requested_ads.unwrap_or(self.slate_size);
         select_scored_slate(
-            self.slate_size,
+            target_ads,
             0.0,
             self.exploration_c,
             self.scoring,

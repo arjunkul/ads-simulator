@@ -86,7 +86,8 @@ pub trait AdServingTarget {
     fn set_day(&mut self, day: usize) -> Result<(), Error>;
     fn set_second_of_day(&mut self, second_of_day: u32) -> Result<(), Error>;
     fn uses_pst_diurnal_timestamps(&self) -> bool;
-    fn serve_ads(&mut self, user_id: &str) -> Self::Response;
+    /// Serve up to `requested_ads` ads for `user_id` as requested by the world model's visit slot count.
+    fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response;
     fn into_response_parts(response: Self::Response) -> (String, Vec<Self::Ad>);
     fn ad_slot_position(ad: &Self::Ad) -> usize;
     fn ad_campaign_index(ad: &Self::Ad) -> usize;
@@ -310,11 +311,12 @@ impl VisitGenerator {
         let user_id = self.user_activity_oracle.user_id(user_index).to_owned();
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        let response = ad_server.serve_ads(&user_id);
+        let response = ad_server.serve_ads(&user_id, self.config.slots_per_visit);
         Ok((request_id, user_index, response))
     }
 
-    /// Issue a single preference-independent ad request to `ad_server` and return `(request_id, response)`.
+    /// Issue a single preference-independent ad request to `ad_server` requesting `slots_per_visit`
+    /// ads and return `(request_id, response)`.
     pub fn generate_request<T: AdServingTarget>(
         &mut self,
         ad_server: &mut T,
@@ -324,8 +326,8 @@ impl VisitGenerator {
     }
 
     /// Execute one simulated day (1-based `day`), generating user visits, querying
-    /// `ad_server.serve_ads(user_id)`, accepting at most `slots_per_visit` ads per visitor,
-    /// evaluating visitor clicks via [`UserActivityOracle`], recording outcomes back to
+    /// `ad_server.serve_ads(user_id, slots_per_visit)`, accepting at most `slots_per_visit` ads per
+    /// visitor, evaluating visitor clicks via [`UserActivityOracle`], recording outcomes back to
     /// `ad_server.record_impression`, and notifying `on_impression` for each delivered impression.
     pub fn run_day<T, F>(
         &mut self,
@@ -502,6 +504,18 @@ mod tests {
         slate_size: usize,
         cpc_cents: u64,
         empty: bool,
+        last_requested_ads: Option<usize>,
+    }
+
+    impl MockAdServer {
+        fn new(slate_size: usize, cpc_cents: u64, empty: bool) -> Self {
+            Self {
+                slate_size,
+                cpc_cents,
+                empty,
+                last_requested_ads: None,
+            }
+        }
     }
 
     impl AdServingTarget for MockAdServer {
@@ -520,7 +534,8 @@ mod tests {
             false
         }
 
-        fn serve_ads(&mut self, user_id: &str) -> Self::Response {
+        fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response {
+            self.last_requested_ads = Some(requested_ads);
             if self.empty {
                 return (user_id.to_owned(), Vec::new());
             }
@@ -570,13 +585,9 @@ mod tests {
         let mp = generate_marketplace(42);
         let user_ids: Vec<String> = mp.users.iter().map(|u| u.id.clone()).collect();
         let category_ids: Vec<String> = mp.categories.iter().map(|c| c.id.clone()).collect();
-        // Even if an ad server returns a 20-ad slate, the world produces 1 slot/visitor
-        // and only accepts the single top ad (slot 1).
-        let mut ad_server = MockAdServer {
-            slate_size: 20,
-            cpc_cents: 100,
-            empty: false,
-        };
+        // Even if a misbehaving ad server ignores requested_ads and returns 20 ads,
+        // the world requests 1 slot/visitor and only accepts the single top ad (slot 1).
+        let mut ad_server = MockAdServer::new(20, 100, false);
         let mut generator = VisitGenerator::new(
             user_ids,
             category_ids,
@@ -593,6 +604,7 @@ mod tests {
                 assert_eq!(imp.slot_position, 1);
             })
             .unwrap();
+        assert_eq!(ad_server.last_requested_ads, Some(DEFAULT_SLOTS_PER_VISIT));
         assert_eq!(day1.day, 1);
         assert_eq!(day1.ad_requests, DEFAULT_DAILY_REQUESTS as u64);
         assert_eq!(day1.impressions, 12_000);
@@ -607,11 +619,7 @@ mod tests {
         let mp = generate_marketplace(42);
         let user_ids: Vec<String> = mp.users.iter().map(|u| u.id.clone()).collect();
         let category_ids: Vec<String> = mp.categories.iter().map(|c| c.id.clone()).collect();
-        let mut ad_server = MockAdServer {
-            slate_size: 20,
-            cpc_cents: 100,
-            empty: false,
-        };
+        let mut ad_server = MockAdServer::new(20, 100, false);
         let mut generator = VisitGenerator::new(
             user_ids.clone(),
             category_ids.clone(),
@@ -633,14 +641,11 @@ mod tests {
                 assert_eq!(imp.slot_position, 1);
             })
             .unwrap();
+        assert_eq!(ad_server.last_requested_ads, Some(DEFAULT_SLOTS_PER_VISIT));
         assert_eq!(day1.impressions, 34);
         assert_eq!(day1.ad_requests, 34);
 
-        let mut empty_server = MockAdServer {
-            slate_size: 1,
-            cpc_cents: 100,
-            empty: true,
-        };
+        let mut empty_server = MockAdServer::new(1, 100, true);
         let mut gen2 = VisitGenerator::new(
             user_ids,
             category_ids,
@@ -662,16 +667,8 @@ mod tests {
     #[test]
     fn from_marketplace_with_world_model_v1_runs_deterministically_with_clicks() {
         let mp = generate_marketplace(42);
-        let mut server_a = MockAdServer {
-            slate_size: 1,
-            cpc_cents: 100,
-            empty: false,
-        };
-        let mut server_b = MockAdServer {
-            slate_size: 1,
-            cpc_cents: 100,
-            empty: false,
-        };
+        let mut server_a = MockAdServer::new(1, 100, false);
+        let mut server_b = MockAdServer::new(1, 100, false);
         let cfg = VisitGeneratorConfig {
             seed: 42,
             preference_seed: Some(42),

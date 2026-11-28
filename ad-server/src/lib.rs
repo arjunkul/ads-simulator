@@ -520,19 +520,51 @@ impl AdServer {
         Ok(self.serve_ads(user_id))
     }
 
-    /// Serve a set of ads from distinct retrieved, paced, scored, bid, and ranked campaigns for `user_id`.
+    /// Convenience helper setting `day` (`1..=30`) before serving up to `requested_ads` ads for `user_id`.
+    pub fn serve_ads_for_day_with_slots(
+        &mut self,
+        day: usize,
+        user_id: &str,
+        requested_ads: usize,
+    ) -> Result<AdResponse, Error> {
+        self.set_day(day)?;
+        Ok(self.serve_ads_with_slots(user_id, requested_ads))
+    }
+
+    /// Serve up to `slate_size()` ads from distinct retrieved, paced, scored, bid, and ranked
+    /// campaigns for `user_id`.
+    pub fn serve_ads(&mut self, user_id: &str) -> AdResponse {
+        let requested_ads = self.ranker.slate_size();
+        self.serve_ads_with_slots(user_id, requested_ads)
+    }
+
+    /// Serve up to `requested_ads` ads (as requested by the world model) from distinct retrieved,
+    /// paced, scored, bid, and ranked campaigns for `user_id`.
     ///
     /// Guarantees:
     /// - Stage 1 (Retrieval): O(20) lookup via [`CampaignRetriever`] (`Retrieve-V0`, up to 20 funded campaigns).
     /// - Stage 2 (Pacing): Applies [`PacingStrategy`] (`P0`/`P1`/`P2`/`pacing-1`) for `(day, second_of_day)`.
-    /// - Stage 3–5 (Scoring, Bidding, Ranking): Scores & bids candidates and selects up to `slate_size()`
-    ///   distinct funded campaigns.
-    pub fn serve_ads(&mut self, user_id: &str) -> AdResponse {
+    /// - Stage 3–5 (Scoring, Bidding, Ranking): Scores & bids candidates and selects at most
+    ///   `requested_ads` distinct funded campaigns across every scoring strategy (`S0`–`S3`,
+    ///   `Score-R1`, `Score-XGB`).
+    pub fn serve_ads_with_slots(&mut self, user_id: &str, requested_ads: usize) -> AdResponse {
         let retrieval = self.config.retrieval;
         let strategy = self.ranker.strategy();
         let scoring = self.config.scoring;
         let pacing = self.config.pacing;
         let bidding = self.config.bidding;
+        if requested_ads == 0 {
+            return AdResponse {
+                user_id: user_id.to_owned(),
+                retrieval,
+                strategy,
+                scoring,
+                pacing,
+                bidding,
+                ads: Vec::new(),
+            };
+        }
+
         let user_index = self.user_index_lookup.get(user_id).copied();
         let req = RetrievalRequest {
             day: self.current_day,
@@ -555,11 +587,12 @@ impl AdServer {
             };
         }
 
-        let max_ads = self.ranker.slate_size();
+        let max_ads = requested_ads;
         let ctx = ServingContext {
             user_index,
             ml_scorer: self.ml_scorer.as_ref(),
             bidding,
+            requested_ads: Some(requested_ads),
         };
         let selected = if pacing == PacingStrategy::P0 {
             self.ranker.select_campaigns_with_context(
@@ -774,8 +807,8 @@ impl AdServingTarget for AdServer {
         self.pacing() == PacingStrategy::Pacing1
     }
 
-    fn serve_ads(&mut self, user_id: &str) -> Self::Response {
-        AdServer::serve_ads(self, user_id)
+    fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response {
+        AdServer::serve_ads_with_slots(self, user_id, requested_ads)
     }
 
     fn into_response_parts(response: Self::Response) -> (String, Vec<Self::Ad>) {
@@ -1243,5 +1276,95 @@ mod tests {
         .unwrap();
         let err = gen2.run_day(1, &mut broke_server, |_| {}).unwrap_err();
         assert!(err.to_string().contains("cannot be reached on day 1"));
+    }
+
+    #[test]
+    fn all_scoring_strategies_produce_exact_ad_count_requested_by_world_model() {
+        let mp = generate_marketplace(42);
+        let user_ids: Vec<String> = mp.users.iter().map(|u| u.id.clone()).collect();
+        let category_ids: Vec<String> = mp.categories.iter().map(|c| c.id.clone()).collect();
+
+        // Test every scoring strategy across all compatible rankers and both bidding modes:
+        // 1. World requests 1 ad while AdServer static slate_size = 20 -> must produce exactly 1 ad.
+        // 2. World requests 4 ads while AdServer static slate_size = 1 -> must produce exactly 4 ads.
+        // 3. Zero requested ads -> must produce 0 ads.
+        let scenarios = [(20usize, 1usize), (1usize, 4usize)];
+
+        for &scoring in crate::ScoringStrategy::all() {
+            let rankers: &[RankerStrategy] = if scoring == crate::ScoringStrategy::S0 {
+                &[RankerStrategy::R1, RankerStrategy::R2, RankerStrategy::R3]
+            } else {
+                &[RankerStrategy::R2, RankerStrategy::R3]
+            };
+
+            for &ranker in rankers {
+                for &bidding in crate::BiddingStrategy::all() {
+                    for &(server_slate_size, world_slots) in &scenarios {
+                        let mut ad_server = AdServer::from_marketplace(
+                            &mp,
+                            AdServerConfig {
+                                seed: 42,
+                                campaign_budget_cents: Some(50_000),
+                                cpc_cents: 100,
+                                ranker,
+                                scoring,
+                                bidding,
+                                slate_size: server_slate_size,
+                                ..AdServerConfig::default()
+                            },
+                        )
+                        .unwrap();
+
+                        // Zero-slot request always returns an empty response.
+                        let zero_resp = ad_server.serve_ads_with_slots("user-0001", 0);
+                        assert!(zero_resp.ads.is_empty());
+
+                        let mut generator = VisitGenerator::new(
+                            user_ids.clone(),
+                            category_ids.clone(),
+                            VisitGeneratorConfig {
+                                seed: 42,
+                                slots_per_visit: world_slots,
+                                ..VisitGeneratorConfig::default()
+                            },
+                        )
+                        .unwrap();
+
+                        // Cold-start request directly driven by VisitGenerator:
+                        let (_, cold_resp) = generator.generate_request(&mut ad_server).unwrap();
+                        assert_eq!(
+                            cold_resp.ads.len(),
+                            world_slots,
+                            "cold-start mismatch for scoring={scoring}, ranker={ranker}, bidding={bidding}, server_slate={server_slate_size}, world_slots={world_slots}"
+                        );
+                        for (pos, ad) in cold_resp.ads.iter().enumerate() {
+                            assert_eq!(ad.slot_position, pos + 1);
+                        }
+
+                        // Record impressions across all 500 campaigns so subsequent requests exercise
+                        // the observed scoring path (UCB1 / empirical CTR / eCPM / ML fallback).
+                        for c_idx in 0..ad_server.campaigns().len() {
+                            ad_server
+                                .record_impression(1, c_idx, c_idx % 25 == 0)
+                                .unwrap();
+                        }
+
+                        let (_, observed_resp) =
+                            generator.generate_request(&mut ad_server).unwrap();
+                        assert_eq!(
+                            observed_resp.ads.len(),
+                            world_slots,
+                            "observed mismatch for scoring={scoring}, ranker={ranker}, bidding={bidding}, server_slate={server_slate_size}, world_slots={world_slots}"
+                        );
+                        let unique_campaigns: HashSet<_> = observed_resp
+                            .ads
+                            .iter()
+                            .map(|a| a.campaign_index)
+                            .collect();
+                        assert_eq!(unique_campaigns.len(), world_slots);
+                    }
+                }
+            }
+        }
     }
 }
