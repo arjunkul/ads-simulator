@@ -93,6 +93,14 @@
     tbody tr.clickable { cursor: pointer; transition: background 120ms ease; }
     tbody tr.clickable:hover { background: var(--surface-alt); }
     tbody tr.selected { background: var(--primary-bg); }
+    td.diff-cell {
+      background: rgba(250, 204, 21, 0.22);
+      box-shadow: inset 0 0 0 1px rgba(234, 179, 8, 0.55);
+    }
+    .diff-swatch {
+      display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: -1px;
+      background: rgba(250, 204, 21, 0.30); border: 1px solid rgba(234, 179, 8, 0.70);
+    }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .badge {
       display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600; white-space: nowrap;
@@ -129,17 +137,17 @@
     <header>
       <div>
         <h1>Ads-Simulator · System Strategy Dashboard</h1>
-        <p class="subtitle">Explicit 5-axis <code>ad-server</code> + <code>ads-ml</code> + <code>world-generator</code> strategy contract (<strong>Retrieval × Pacing × Bidding × Scoring × Ranking × World Model</strong>) — 30-day 100M-impression 4-profile benchmark (500 campaigns · 50 advertisers · 1,000 shoppers · $1 CPC · Seed 42)</p>
+        <p class="subtitle">Explicit 5-axis <code>ad-server</code> + <code>ads-ml</code> + <code>world-generator</code> strategy contract (<strong>Retrieval × Pacing × Bidding × Scoring × Ranking × World Model</strong>) — 30-day 100M-impression single-slot 4-profile benchmark (1 slot/visit · Top-20 Retrieve-V0 · 500 campaigns · 50 advertisers · 1,000 shoppers · $1 CPC · Seed 42)</p>
       </div>
-      <span class="run-pill mono">100,000,000 Impr · $10k–$100k/camp · $27.99M Pool</span>
+      <span class="run-pill mono">100,000,000 Impr · 1 Slot/Visit · $10k–$100k/camp</span>
     </header>
 
     <section class="kpi-grid" id="kpi-strip"></section>
 
     <section class="card" style="padding: 0; overflow: hidden;">
       <div style="padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-        <strong>100M-Impression Benchmark Runs (4 Profiles · Explicit Retrieval · Ranking · Scoring · Pacing · Bidding · World Model)</strong>
-        <span style="font-size: 0.8rem; color: var(--muted);">Click any run row to inspect exact 5-axis pipeline formula, world model, delivery spread &amp; top campaigns</span>
+        <strong>100M-Impression Single-Slot Benchmark Runs (4 Profiles · 100M Requests · Top-20 Retrieve-V0)</strong>
+        <span style="font-size: 0.8rem; color: var(--muted);"><span class="diff-swatch"></span> Yellow stack cells changed vs. previous row · Click any row to inspect details</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -170,8 +178,8 @@
     <section class="card">
       <div class="chart-header">
         <div>
-          <strong>30-Day Daily Trajectory (100M Impressions · 4 Profiles)</strong>
-          <div style="font-size:0.8rem;color:var(--muted);">Apples-to-apples Top-20 Retrieve-V0 comparison: P4 (Score-R1 · WM-v1) wins all 30/30 days at 0.4411% CTR ($441k spend, 2.19× P3), while P3 (Score-R1 · WM-v0) averages 0.2014% CTR ($201k) with candidates capped at slate size 20</div>
+          <strong>30-Day Daily Trajectory (100M Single-Slot Impressions · 4 Profiles)</strong>
+          <div style="font-size:0.8rem;color:var(--muted);">Single-slot winner selection out of 20 retrieved candidates: P3 (Score-R1 · WM-v0) saturates the 2.57% Top-20 retrieval oracle ceiling (2.4502% overall, 12.18× P1); P4 (Score-R1 · WM-v1) wins all 30/30 days at 3.1236% overall CTR (3.31% Days 16–30, $3.12M spend)</div>
         </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
           <div class="legend">
@@ -186,7 +194,7 @@
           </div>
           <div class="controls" role="group" aria-label="Chart view">
             <button class="btn active" data-scope="all">All 4 Profiles</button>
-            <button class="btn" data-scope="baseline">Zoom WM-v0 (P1 / P2 / P3)</button>
+            <button class="btn" data-scope="baseline">Zoom Baselines (P1 / P2)</button>
           </div>
         </div>
       </div>
@@ -206,7 +214,7 @@
 
     <footer>
       <span>Source: <code>ad-server/src/{retrieval,bidding,ranker,strategy}.rs</code> · <code>world-generator/src/{user_activity_oracle,visit_generator,timestamp}.rs</code> · <code>ml/src/{model,xgboost}.rs</code></span>
-      <span class="mono">~5,000,010–5,000,073 requests · 20.00 ads/req · 0/500 exhausted across all 4 runs</span>
+      <span class="mono">100,000,000 requests · 1.00 ad/req (slots_per_visit = 1) · 0/500 exhausted across all 4 runs</span>
     </footer>
   </div>
 
@@ -249,49 +257,49 @@
         "P1 · R1/S0/P0": {
           id: "P1 · R1/S0/P0",
           worldModel: "world-model-v0", worldModelName: "Binary Category Oracle",
-          retrieval: "Retrieve-V0", retrievalName: "Active Budget Pool",
+          retrieval: "Retrieve-V0", retrievalName: "Active Budget Pool (Top-20)",
           ranking: "R1", rankingName: "Random Budgeted Selector",
           scoring: "S0", scoringName: "Uniform (Unscored)",
           pacing: "P0", pacingName: "Unpaced (ASAP Hard Cap)",
           bidding: "bidding-basebid", biddingName: "Flat Base Bid",
-          slate: 20,
-          ctr: 0.2010, spend: "$201,037.00", clicks: "201,037", ecpm: "$2.01",
-          gini: "0.094", top10: "12.9%", util: "0.72%", exhausted: "0 / 500", zeroClick: 0,
-          impRange: "198,915 – 201,271 (median 199,991, σ 415)",
-          maxUtil: "4.30% (advertiser-07-campaign-06)",
-          daysWon: "0 / 30", runtime: "55s",
+          slate: 1,
+          ctr: 0.2011, spend: "$201,062.00", clicks: "201,062", ecpm: "$2.01",
+          gini: "0.081", top10: "12.7%", util: "0.72%", exhausted: "0 / 500", zeroClick: 0,
+          impRange: "198,651 – 201,875 (median 200,013, σ 449)",
+          maxUtil: "4.10% (advertiser-49-campaign-09, $412 / $10,055)",
+          daysWon: "0 / 30", runtime: "3m 22s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R1 --scoring S0 --pacing P0 --bidding bidding-basebid --world-model world-model-v0 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "Unbiased uniform baseline under world-model-v0. Every campaign receives ~200,000 impressions (σ = 415), converging tightly to the 0.201% population-average CTR with minimal spend dispersion (Gini 0.094).",
-          dailyCtr: [0.2046,0.1965,0.2007,0.2004,0.2006,0.1987,0.2005,0.1973,0.1998,0.2004,0.2011,0.2043,0.2002,0.2020,0.2005,0.2021,0.1999,0.1981,0.2016,0.2025,0.1999,0.2054,0.2032,0.2070,0.2023,0.1997,0.1993,0.1998,0.2011,0.2019],
-          dailySpend: [6820,6549,6691,6681,6687,6624,6684,6577,6659,6679,6704,6810,6672,6733,6682,6737,6663,6602,6721,6750,6662,6847,6772,6901,6742,6655,6642,6659,6702,6730],
+          notes: "Unbiased single-slot uniform baseline under world-model-v0 (100M requests, 1 ad/visit from Top-20 Retrieve-V0). Every campaign receives ~200,000 impressions (σ = 449), converging tightly to the 0.201% population-average CTR (peak 0.2061% on Day 6) with minimal spend dispersion (Gini 0.081).",
+          dailyCtr: [0.2000,0.2046,0.2009,0.2037,0.2051,0.2061,0.2005,0.1963,0.2006,0.1999,0.1983,0.2032,0.2036,0.2043,0.1984,0.2012,0.2033,0.1997,0.1963,0.1971,0.2008,0.2026,0.1988,0.2017,0.1992,0.2035,0.2009,0.2005,0.2009,0.2000],
+          dailySpend: [6667,6821,6697,6791,6838,6869,6683,6543,6687,6662,6611,6774,6785,6811,6612,6705,6777,6655,6542,6571,6692,6754,6626,6722,6640,6784,6697,6684,6697,6665],
           topCamps: [
-            { id: "advertiser-41-campaign-10", cat: "cat-008", stat: "200,223 impr · 573 clicks (0.286%)" },
-            { id: "advertiser-31-campaign-05", cat: "cat-001", stat: "199,952 impr · 570 clicks (0.285%)" },
-            { id: "advertiser-10-campaign-08", cat: "cat-094", stat: "200,457 impr · 550 clicks (0.274%)" }
+            { id: "advertiser-45-campaign-09", cat: "cat-049", stat: "200,397 impr · 573 clicks (0.286%)" },
+            { id: "advertiser-45-campaign-08", cat: "cat-049", stat: "199,678 impr · 566 clicks (0.283%)" },
+            { id: "advertiser-17-campaign-05", cat: "cat-070", stat: "199,663 impr · 546 clicks (0.273%)" }
           ]
         },
         "P2 · R2/S1/P0": {
           id: "P2 · R2/S1/P0",
           worldModel: "world-model-v0", worldModelName: "Binary Category Oracle",
-          retrieval: "Retrieve-V0", retrievalName: "Active Budget Pool",
+          retrieval: "Retrieve-V0", retrievalName: "Active Budget Pool (Top-20)",
           ranking: "R2", rankingName: "Bandit Top-K + ε-Greedy",
           scoring: "S1", scoringName: "Online UCB1 CTR",
           pacing: "P0", pacingName: "Unpaced (ASAP Hard Cap)",
           bidding: "bidding-basebid", biddingName: "Flat Base Bid",
-          slate: 20,
-          ctr: 0.2463, spend: "$246,279.00", clicks: "246,279", ecpm: "$2.46",
-          gini: "0.837", top10: "82.7%", util: "0.88%", exhausted: "0 / 500", zeroClick: 0,
-          impRange: "20,651 – 4,837,518 (median 36,321, σ 697,698)",
-          maxUtil: "66.76% (advertiser-40-campaign-06, $9,532 / $14,278)",
-          daysWon: "0 / 30", runtime: "200s",
+          slate: 1,
+          ctr: 0.2400, spend: "$240,031.00", clicks: "240,031", ecpm: "$2.40",
+          gini: "0.782", top10: "72.2%", util: "0.86%", exhausted: "0 / 500", zeroClick: 0,
+          impRange: "20,102 – 3,236,648 (median 42,629, σ 463,111)",
+          maxUtil: "39.17% (advertiser-48-campaign-02, $6,453 / $16,475)",
+          daysWon: "0 / 30", runtime: "6m 45s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R2 --scoring S1 --pacing P0 --bidding bidding-basebid --world-model world-model-v0 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "User-blind UCB1 bandit with 10% ε-greedy exploration under world-model-v0. Beats P1/P3 on Day 1 (0.2202%) via online intra-day learning, then saturates the ~0.252% user-blind ceiling (Days 16–30 avg: 0.2514%) while heavily concentrating spend (Gini 0.837, top-10% share 82.7%).",
-          dailyCtr: [0.2202,0.2296,0.2337,0.2416,0.2388,0.2359,0.2463,0.2437,0.2474,0.2462,0.2483,0.2479,0.2441,0.2482,0.2496,0.2500,0.2506,0.2516,0.2509,0.2482,0.2480,0.2530,0.2480,0.2544,0.2529,0.2512,0.2494,0.2527,0.2533,0.2528],
-          dailySpend: [7340,7655,7791,8054,7959,7862,8209,8123,8247,8207,8278,8262,8136,8273,8319,8333,8352,8388,8364,8272,8268,8433,8267,8481,8430,8373,8313,8422,8443,8425],
+          notes: "Single-slot user-blind UCB1 bandit with 10% ε-greedy exploration picking 1 winner out of 20 retrieved candidates under world-model-v0. Beats P1/P3 on Day 1 (0.2141%) via online intra-day learning, reaches 0.2437% across Days 16–30 (peak 0.2499% on Day 28, 1.19× P1), while heavily concentrating spend (Gini 0.782, top-10% share 72.2%).",
+          dailyCtr: [0.2141,0.2282,0.2291,0.2382,0.2369,0.2345,0.2391,0.2378,0.2403,0.2401,0.2392,0.2396,0.2415,0.2434,0.2441,0.2459,0.2442,0.2386,0.2384,0.2427,0.2422,0.2465,0.2429,0.2423,0.2456,0.2450,0.2419,0.2499,0.2442,0.2448],
+          dailySpend: [7136,7606,7636,7939,7897,7816,7971,7926,8009,8002,7973,7986,8050,8114,8135,8197,8141,7953,7945,8091,8072,8218,8095,8077,8187,8168,8062,8329,8141,8159],
           topCamps: [
-            { id: "advertiser-41-campaign-10", cat: "cat-008", stat: "4,781,298 impr · 12,873 clicks (0.269%)" },
-            { id: "advertiser-20-campaign-03", cat: "cat-094", stat: "4,837,518 impr · 12,641 clicks (0.261%)" },
-            { id: "advertiser-04-campaign-05", cat: "cat-036", stat: "4,834,110 impr · 12,458 clicks (0.258%)" }
+            { id: "advertiser-45-campaign-09", cat: "cat-049", stat: "3,236,648 impr · 8,779 clicks (0.271%)" },
+            { id: "advertiser-45-campaign-08", cat: "cat-049", stat: "3,100,229 impr · 8,549 clicks (0.276%)" },
+            { id: "advertiser-05-campaign-02", cat: "cat-049", stat: "3,147,602 impr · 8,520 clicks (0.271%)" }
           ]
         },
         "P3 · R3/Score-R1/pacing-1/autobid": {
@@ -302,20 +310,20 @@
           scoring: "Score-R1", scoringName: "PyTorch L2 LR CTR",
           pacing: "pacing-1", pacingName: "24h PST Intraday Linear",
           bidding: "bidding-autobid-v0", biddingName: "eCPM Auto-Bid V0",
-          slate: 20,
-          ctr: 0.2014, spend: "$201,406.00", clicks: "201,406", ecpm: "$2.01",
-          gini: "0.079", top10: "12.6%", util: "0.72%", exhausted: "0 / 500", zeroClick: 0,
-          impRange: "198,472 – 201,517 (median 200,000, σ 441)",
-          maxUtil: "4.22% (advertiser-07-campaign-06, $464 / $10,983)",
-          daysWon: "0 / 30", runtime: "28m 26s",
+          slate: 1,
+          ctr: 2.4502, spend: "$2,450,161.00", clicks: "2,450,161", ecpm: "$24.50",
+          gini: "0.105", top10: "13.5%", util: "8.75%", exhausted: "0 / 500", zeroClick: 0,
+          impRange: "89,921 – 1,055,318 (median 184,798, σ 75,248)",
+          maxUtil: "50.85% (advertiser-42-campaign-01, $5,981 / $11,762)",
+          daysWon: "0 / 30", runtime: "39m 20s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R3 --scoring Score-R1 --pacing pacing-1 --bidding bidding-autobid-v0 --world-model world-model-v0 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "Apples-to-apples counterpart to P4: identical PyTorch L2 LR (Score-R1) + R3 + 24h PST linear intraday pacing + eCPM autobidding + Top-20 Retrieve-V0 stack evaluated under world-model-v0. Because Retrieve-V0 caps candidates at 20 uniformly sampled funded campaigns per request (= slate_size 20, σ = 441 impr/campaign), Score-R1/R3 only reorders the 20 retrieved ads without filtering across the 500-campaign pool, averaging 0.2014% CTR ($201,406 spend, peak 0.2068% on Day 10, Spend Gini 0.079).",
-          dailyCtr: [0.2020,0.2004,0.2047,0.2017,0.2044,0.2048,0.1968,0.1994,0.1999,0.2068,0.2003,0.2024,0.2024,0.2042,0.2021,0.2017,0.2030,0.2002,0.2013,0.2013,0.2056,0.2038,0.2016,0.1973,0.1954,0.2003,0.1982,0.2000,0.1983,0.2017],
-          dailySpend: [6735,6681,6825,6724,6813,6828,6561,6648,6662,6893,6678,6747,6747,6808,6736,6723,6768,6672,6711,6710,6852,6794,6719,6576,6513,6676,6608,6666,6609,6723],
+          notes: "Single-slot personalized PyTorch L2 LR (Score-R1) + R3 + 24h PST linear intraday pacing + eCPM autobidding selecting 1 winner out of 20 uniformly retrieved candidates under world-model-v0. Cold-starts at 0.2001% on Day 1, leaps to 2.1137% on Day 2, and reaches 2.5700% across Days 16–30 (peak 2.5893% on Day 24) — saturating ~100% of the Top-20 Retrieve-V0 oracle ceiling ((1 - 0.95^20) × 4% = 2.566%) while maintaining fair spend distribution (Gini 0.105).",
+          dailyCtr: [0.2001,2.1137,2.2936,2.4186,2.4633,2.4981,2.5150,2.5311,2.5383,2.5559,2.5536,2.5588,2.5610,2.5776,2.5766,2.5711,2.5802,2.5783,2.5622,2.5689,2.5682,2.5858,2.5580,2.5893,2.5541,2.5695,2.5646,2.5647,2.5715,2.5635],
+          dailySpend: [6670,70456,76454,80619,82109,83271,83832,84371,84609,85196,85119,85292,85368,85921,85888,85702,86006,85942,85406,85629,85605,86193,85268,86310,85136,85649,85485,85489,85717,85449],
           topCamps: [
-            { id: "advertiser-05-campaign-02", cat: "cat-049", stat: "199,997 impr · 574 clicks (0.287%)" },
-            { id: "advertiser-05-campaign-04", cat: "cat-049", stat: "200,204 impr · 564 clicks (0.282%)" },
-            { id: "advertiser-45-campaign-04", cat: "cat-049", stat: "200,529 impr · 564 clicks (0.281%)" }
+            { id: "advertiser-47-campaign-09", cat: "cat-070", stat: "234,711 impr · 7,702 clicks (3.281%)" },
+            { id: "advertiser-27-campaign-08", cat: "cat-070", stat: "231,891 impr · 7,670 clicks (3.308%)" },
+            { id: "advertiser-37-campaign-02", cat: "cat-070", stat: "224,653 impr · 7,588 clicks (3.378%)" }
           ]
         },
         "P4 · R3/Score-R1/pacing-1/autobid · WM-v1": {
@@ -326,20 +334,20 @@
           scoring: "Score-R1", scoringName: "PyTorch L2 LR CTR",
           pacing: "pacing-1", pacingName: "24h PST Intraday Linear",
           bidding: "bidding-autobid-v0", biddingName: "eCPM Auto-Bid V0",
-          slate: 20,
-          ctr: 0.4411, spend: "$441,071.00", clicks: "441,071", ecpm: "$4.41",
-          gini: "0.289", top10: "22.1%", util: "1.58%", exhausted: "0 / 500", zeroClick: 0,
-          impRange: "198,599 – 201,112 (median 199,990, σ 456)",
-          maxUtil: "14.82% (advertiser-09-campaign-10, $4,328 / $29,194)",
-          daysWon: "30 / 30", runtime: "28m 33s",
+          slate: 1,
+          ctr: 3.1236, spend: "$3,123,589.00", clicks: "3,123,589", ecpm: "$31.24",
+          gini: "0.459", top10: "31.7%", util: "11.16%", exhausted: "0 / 500", zeroClick: 0,
+          impRange: "6,601 – 1,660,330 (median 137,741, σ 213,302)",
+          maxUtil: "97.15% (advertiser-09-campaign-10, $28,361 / $29,194)",
+          daysWon: "30 / 30", runtime: "38m 28s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R3 --scoring Score-R1 --pacing pacing-1 --bidding bidding-autobid-v0 --world-model world-model-v1 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "Identical 5-axis serving stack and Top-20 Retrieve-V0 cap as P3, differing only in world-model-v1 (hierarchical group/category/advertiser/combo logit shifts, per-impression stochastic noise, and 0.2% non-preferred background CTR). Wins all 30/30 days at 0.4411% overall CTR (2.19× apples-to-apples P3, peak 0.4517% on Day 18, $441,071 spend). With uniform Top-20 retrieval (σ = 456 impr/campaign), Spend Gini rises from 0.079 (P3) to 0.289 (P4) purely from world-model-v1's hierarchical CTR dispersion (top campaign advertiser-09-campaign-10 hits 2.156% CTR).",
-          dailyCtr: [0.4369,0.4370,0.4316,0.4426,0.4499,0.4389,0.4368,0.4399,0.4387,0.4468,0.4447,0.4430,0.4400,0.4388,0.4372,0.4374,0.4435,0.4517,0.4427,0.4446,0.4452,0.4415,0.4402,0.4374,0.4342,0.4370,0.4510,0.4419,0.4407,0.4405],
-          dailySpend: [14563,14567,14387,14753,14997,14631,14560,14664,14623,14892,14823,14765,14668,14625,14572,14579,14783,15056,14757,14821,14839,14718,14674,14581,14472,14565,15032,14731,14689,14684],
+          notes: "Identical single-slot 5-axis serving stack as P3, differing only in world-model-v1 (hierarchical group/category/advertiser/combo logit shifts, per-impression stochastic noise, and 0.2% non-preferred background CTR). Cold-starts at 0.4355% on Day 1, leaps to 2.4352% on Day 2, and averages 3.3098% across Days 16–30 (peak 3.3417% on Day 28, winning all 30/30 days at $3.12M spend = 7.17× its own Day 1 baseline vs P3's 12.18× vs P1). Spend Gini rises to 0.459 as Score-R1 concentrates volume onto high-CTR hierarchical winners (advertiser-09-campaign-10 hits 97.15% budget utilization).",
+          dailyCtr: [0.4355,2.4352,2.9395,3.0514,3.1097,3.1019,3.1271,3.1891,3.1669,3.2096,3.2407,3.2470,3.2399,3.2870,3.2804,3.2775,3.2921,3.2869,3.3009,3.3070,3.2927,3.2916,3.3128,3.3174,3.3143,3.3270,3.3162,3.3417,3.3345,3.3340],
+          dailySpend: [14517,81174,97985,101713,103658,103398,104237,106304,105564,106988,108022,108233,107998,109565,109346,109250,109736,109564,110031,110233,109758,109719,110426,110581,110475,110901,110541,111390,111150,111132],
           topCamps: [
-            { id: "advertiser-09-campaign-10", cat: "cat-085", stat: "200,725 impr · 4,328 clicks (2.156%)" },
-            { id: "advertiser-44-campaign-02", cat: "cat-036", stat: "199,893 impr · 3,699 clicks (1.850%)" },
-            { id: "advertiser-05-campaign-08", cat: "cat-047", stat: "200,298 impr · 2,526 clicks (1.261%)" }
+            { id: "advertiser-44-campaign-02", cat: "cat-036", stat: "1,660,330 impr · 47,103 clicks (2.837%)" },
+            { id: "advertiser-05-campaign-08", cat: "cat-047", stat: "1,581,416 impr · 32,313 clicks (2.043%)" },
+            { id: "advertiser-27-campaign-08", cat: "cat-070", stat: "1,222,126 impr · 29,440 clicks (2.409%)" }
           ]
         }
       }
@@ -367,17 +375,17 @@
         <div class="card">
           <div class="kpi-label">Registered Strategy Stack</div>
           <div class="kpi-value">1 × 3 × 6 × 4 × 2 · 2 WM</div>
-          <div class="kpi-sub">1 Retr · 3 Rank · 6 Score · 4 Pace · 2 Bid · 2 World Models</div>
+          <div class="kpi-sub">1 Retr · 3 Rank · 6 Score · 4 Pace · 2 Bid · 1 Slot/Visit</div>
         </div>
         <div class="card">
           <div class="kpi-label">P3 · World Model v0 CTR</div>
           <div class="kpi-value" style="color: var(--r3);">${r3.ctr.toFixed(4)}%</div>
-          <div class="kpi-sub">${r3.spend} (${r3Mult.toFixed(2)}× vs P1 · Top-20 Retrieve-V0)</div>
+          <div class="kpi-sub">${r3.spend} (${r3Mult.toFixed(2)}× vs P1 · 2.57% Days 16–30 ≈ ceiling)</div>
         </div>
         <div class="card">
           <div class="kpi-label">P4 · World Model v1 CTR</div>
           <div class="kpi-value" style="color: var(--r4);">${r4.ctr.toFixed(4)}%</div>
-          <div class="kpi-sub">${r4.spend} (${r4VsR3.toFixed(2)}× vs P3 · wins 30/30 days)</div>
+          <div class="kpi-sub">${r4.spend} (${r4VsR3.toFixed(2)}× vs P3 · 3.31% Days 16–30 · 30/30 won)</div>
         </div>
         <div class="card">
           <div class="kpi-label">Spend Fairness (Gini)</div>
@@ -388,8 +396,10 @@
 
       const tbody = document.getElementById("strategy-tbody");
       tbody.innerHTML = "";
-      for (const id of RUN_ORDER) {
+      RUN_ORDER.forEach((id, idx) => {
         const m = BENCHMARK.metrics[id];
+        const prev = idx > 0 ? BENCHMARK.metrics[RUN_ORDER[idx - 1]] : null;
+        const diffCls = (key) => (prev && m[key] !== prev[key] ? "diff-cell" : "");
         const lift = id === "P1 · R1/S0/P0"
           ? `<span class="badge badge-warning">Baseline</span>`
           : `<span class="badge badge-success">${(m.ctr / r1.ctr).toFixed(2)}× (+${(((m.ctr / r1.ctr) - 1) * 100).toFixed(1)}%)</span>`;
@@ -398,13 +408,13 @@
         tr.className = "clickable" + (id === selectedRun ? " selected" : "");
         tr.innerHTML = `
           <td><strong class="mono">${m.id}</strong><div style="font-size:0.75rem;color:var(--muted);">Runtime ${m.runtime}</div></td>
-          <td><span class="badge ${wmBadge} mono">${m.worldModel}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.worldModelName}</div></td>
-          <td><span class="badge badge-primary mono">${m.retrieval}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.retrievalName}</div></td>
-          <td><span class="badge badge-success mono">${m.ranking}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.rankingName}</div></td>
-          <td><span class="badge badge-purple mono">${m.scoring}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.scoringName}</div></td>
-          <td><span class="badge badge-warning mono">${m.pacing}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.pacingName}</div></td>
-          <td><span class="badge badge-primary mono">${m.bidding}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.biddingName}</div></td>
-          <td class="mono">${m.slate}</td>
+          <td class="${diffCls("worldModel")}"><span class="badge ${wmBadge} mono">${m.worldModel}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.worldModelName}</div></td>
+          <td class="${diffCls("retrievalName")}"><span class="badge badge-primary mono">${m.retrieval}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.retrievalName}</div></td>
+          <td class="${diffCls("ranking")}"><span class="badge badge-success mono">${m.ranking}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.rankingName}</div></td>
+          <td class="${diffCls("scoring")}"><span class="badge badge-purple mono">${m.scoring}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.scoringName}</div></td>
+          <td class="${diffCls("pacing")}"><span class="badge badge-warning mono">${m.pacing}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.pacingName}</div></td>
+          <td class="${diffCls("bidding")}"><span class="badge badge-primary mono">${m.bidding}</span><div style="font-size:0.75rem;color:var(--muted);margin-top:2px;">${m.biddingName}</div></td>
+          <td class="mono ${diffCls("slate")}">${m.slate}</td>
           <td class="mono"><strong>${m.ctr.toFixed(4)}%</strong></td>
           <td>${lift}</td>
           <td class="mono">${m.spend}<div style="font-size:0.74rem;color:var(--muted);">${m.clicks} clicks · ${m.util}</div></td>
@@ -415,7 +425,7 @@
         `;
         tr.addEventListener("click", () => { selectedRun = id; render(); });
         tbody.appendChild(tr);
-      }
+      });
 
       const sel = BENCHMARK.metrics[selectedRun];
       document.getElementById("detail-panel").innerHTML = `
@@ -490,15 +500,15 @@
 
       const w = 980, h = 250, padL = 64, padR = 20, padT = 16, padB = 30;
       const isAll = chartScope === "all";
-      const minV = isAll ? (chartMetric === "ctr" ? 0.18 : 6000) : (chartMetric === "ctr" ? 0.19 : 6300);
-      const maxV = isAll ? (chartMetric === "ctr" ? 0.48 : 16000) : (chartMetric === "ctr" ? 0.26 : 8700);
+      const minV = isAll ? 0 : (chartMetric === "ctr" ? 0.19 : 6300);
+      const maxV = isAll ? (chartMetric === "ctr" ? 3.5 : 120000) : (chartMetric === "ctr" ? 0.26 : 8700);
       const x = (i) => padL + (i / 29) * (w - padL - padR);
       const y = (v) => padT + (1 - (v - minV) / (maxV - minV)) * (h - padT - padB);
       const pathOf = (arr) => arr.map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
       const ticks = isAll
-        ? (chartMetric === "ctr" ? [0.18, 0.24, 0.30, 0.36, 0.42, 0.48] : [6000, 8000, 10000, 12000, 14000, 16000])
+        ? (chartMetric === "ctr" ? [0.0, 0.7, 1.4, 2.1, 2.8, 3.5] : [0, 30000, 60000, 90000, 120000])
         : (chartMetric === "ctr" ? [0.19, 0.20, 0.22, 0.24, 0.26] : [6500, 7000, 7500, 8000, 8500]);
-      const fmtTick = (t) => chartMetric === "ctr" ? `${t.toFixed(2)}%` : `$${(t / 1000).toFixed(t >= 10000 ? 0 : 1)}k`;
+      const fmtTick = (t) => chartMetric === "ctr" ? `${t.toFixed(2)}%` : `$${(t / 1000).toFixed(t >= 10000 || t === 0 ? 0 : 1)}k`;
 
       const container = document.getElementById("chart-container");
       container.innerHTML = `
@@ -507,16 +517,20 @@
             <line x1="${padL}" x2="${w - padR}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3" opacity="0.7" />
             <text x="${padL - 8}" y="${(y(t) + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11" font-family="ui-monospace,monospace">${fmtTick(t)}</text>
           `).join("")}
+          ${isAll && chartMetric === "ctr" ? `
+            <line x1="${padL}" x2="${w - padR}" y1="${y(2.566).toFixed(1)}" y2="${y(2.566).toFixed(1)}" stroke="var(--r3)" stroke-dasharray="5 4" opacity="0.55" />
+            <text x="${w - padR - 4}" y="${(y(2.566) - 5).toFixed(1)}" text-anchor="end" fill="var(--r3)" font-size="10" font-family="ui-monospace,monospace">2.57% Top-20 Retrieve-V0 WM-v0 Ceiling</text>
+          ` : ""}
           ${[1, 5, 10, 15, 20, 25, 30].map((d) => `
             <text x="${x(d - 1).toFixed(1)}" y="${h - 8}" text-anchor="middle" fill="var(--muted)" font-size="11" font-family="ui-monospace,monospace">Day ${d}</text>
           `).join("")}
           <path d="${pathOf(r1Arr)}" fill="none" stroke="var(--r1)" stroke-width="2" />
           <path d="${pathOf(r2Arr)}" fill="none" stroke="var(--r2)" stroke-width="2.2" />
-          <path d="${pathOf(r3Arr)}" fill="none" stroke="var(--r3)" stroke-width="2.4" />
+          ${isAll ? `<path d="${pathOf(r3Arr)}" fill="none" stroke="var(--r3)" stroke-width="2.5" />` : ""}
           ${isAll ? `<path d="${pathOf(r4Arr)}" fill="none" stroke="var(--r4)" stroke-width="2.8" />` : ""}
           ${r1Arr.map((_, i) => `
             ${isAll ? `<circle cx="${x(i).toFixed(1)}" cy="${y(r4Arr[i]).toFixed(1)}" r="3.2" fill="var(--r4)" />` : ""}
-            <circle cx="${x(i).toFixed(1)}" cy="${y(r3Arr[i]).toFixed(1)}" r="2.8" fill="var(--r3)" />
+            ${isAll ? `<circle cx="${x(i).toFixed(1)}" cy="${y(r3Arr[i]).toFixed(1)}" r="2.8" fill="var(--r3)" />` : ""}
             <circle cx="${x(i).toFixed(1)}" cy="${y(r2Arr[i]).toFixed(1)}" r="2.6" fill="var(--r2)" />
             <circle cx="${x(i).toFixed(1)}" cy="${y(r1Arr[i]).toFixed(1)}" r="2.2" fill="var(--r1)" />
             <rect x="${(x(i) - 14).toFixed(1)}" y="${padT}" width="28" height="${h - padT - padB}" fill="transparent" style="cursor:crosshair;" data-day-idx="${i}" />
@@ -531,7 +545,7 @@
           if (chartMetric === "ctr") {
             readout.innerHTML = `<span>Day ${i + 1}: P4 <strong style="color:var(--r4);">${v4.toFixed(4)}%</strong> · P3 <strong style="color:var(--r3);">${v3.toFixed(4)}%</strong> · P2 <strong style="color:var(--r2);">${v2.toFixed(4)}%</strong> · P1 <strong>${v1.toFixed(4)}%</strong></span><span style="color:var(--r4);">P4 is ${(v4 / v3).toFixed(2)}× P3 · P3 is ${(v3 / v1).toFixed(2)}× P1</span>`;
           } else {
-            readout.innerHTML = `<span>Day ${i + 1}: P4 <strong style="color:var(--r4);">$${v4.toLocaleString()}</strong> · P3 <strong style="color:var(--r3);">$${v3.toLocaleString()}</strong> · P2 <strong style="color:var(--r2);">$${v2.toLocaleString()}</strong> · P1 <strong>$${v1.toLocaleString()}</strong></span><span style="color:var(--r4);">P4 +$${(v4 - v3).toLocaleString()} vs P3</span>`;
+            readout.innerHTML = `<span>Day ${i + 1}: P4 <strong style="color:var(--r4);">$${v4.toLocaleString()}</strong> · P3 <strong style="color:var(--r3);">$${v3.toLocaleString()}</strong> · P2 <strong style="color:var(--r2);">$${v2.toLocaleString()}</strong> · P1 <strong>$${v1.toLocaleString()}</strong></span><span style="color:var(--r4);">P4 +$${(v4 - v3).toLocaleString()} vs P3 · P3 +$${(v3 - v1).toLocaleString()} vs P1</span>`;
           }
         });
       });
