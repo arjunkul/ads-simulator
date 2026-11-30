@@ -40,21 +40,21 @@ pub const V1_NON_PREFERRED_BASE_CTR: f64 = 0.002;
 pub const DEFAULT_WORLD_MODEL: WorldModel = WorldModel::V0;
 
 // Hierarchical logit-space shift std-devs and per-impression noise std-dev bounds for world-model v1.
-const V1_GROUP_SHIFT_STD: f64 = 0.25;
-const V1_GROUP_NOISE_MIN: f64 = 0.05;
-const V1_GROUP_NOISE_MAX: f64 = 0.30;
+const V1_GROUP_SHIFT_STD: f64 = 0.15;
+const V1_GROUP_NOISE_MIN: f64 = 0.10;
+const V1_GROUP_NOISE_MAX: f64 = 0.16;
 
-const V1_CATEGORY_SHIFT_STD: f64 = 0.35;
-const V1_CATEGORY_NOISE_MIN: f64 = 0.05;
-const V1_CATEGORY_NOISE_MAX: f64 = 0.40;
+const V1_CATEGORY_SHIFT_STD: f64 = 0.20;
+const V1_CATEGORY_NOISE_MIN: f64 = 0.12;
+const V1_CATEGORY_NOISE_MAX: f64 = 0.20;
 
-const V1_ADVERTISER_SHIFT_STD: f64 = 0.20;
-const V1_ADVERTISER_NOISE_MIN: f64 = 0.05;
-const V1_ADVERTISER_NOISE_MAX: f64 = 0.25;
+const V1_ADVERTISER_SHIFT_STD: f64 = 0.12;
+const V1_ADVERTISER_NOISE_MIN: f64 = 0.08;
+const V1_ADVERTISER_NOISE_MAX: f64 = 0.14;
 
-const V1_COMBO_SHIFT_STD: f64 = 0.30;
-const V1_COMBO_NOISE_MIN: f64 = 0.05;
-const V1_COMBO_NOISE_MAX: f64 = 0.45;
+const V1_COMBO_SHIFT_STD: f64 = 0.18;
+const V1_COMBO_NOISE_MIN: f64 = 0.12;
+const V1_COMBO_NOISE_MAX: f64 = 0.20;
 
 /// Click-oracle world model version governing shopper click probabilities and noise injection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
