@@ -26,18 +26,20 @@ pub use marketplace::{
 pub use thread_pool::{BatchThreadPool, default_thread_count};
 pub use timestamp::{
     HOURS_PER_DAY, MonotonicPstTimestampStream, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR,
-    TIMESTAMP_RNG_STREAM, TIMEZONE_LABEL, pst_second_from_quantile, sample_pst_second_of_day,
+    TIMESTAMP_RNG_STREAM, TIMEZONE_LABEL, Weekday, pst_second_from_quantile,
+    sample_pst_second_of_day,
 };
 pub use user_activity_oracle::{
-    CLICK_RNG_STREAM, ComboNoiseProfile, DEFAULT_WORLD_MODEL, INTEREST_COUNT,
-    MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle, UserActivityOracleSpec,
-    UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR, WORLD_MODEL_RNG_STREAM, WorldModel,
-    WorldModelInfo, WorldModelV1Params, generate_user_preferences, score_preference,
-    user_activity_oracle_spec,
+    CLICK_RNG_STREAM, ComboNoiseProfile, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL,
+    INTEREST_COUNT, MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle,
+    UserActivityOracleSpec, UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR,
+    WORLD_MODEL_RNG_STREAM, WorldModel, WorldModelInfo, WorldModelV1Params,
+    generate_user_preferences, score_preference, user_activity_oracle_spec,
 };
 pub use visit_generator::{
     AdServingTarget, BatchImpressionEvent, DEFAULT_BATCH_SIZE, DEFAULT_DAILY_REQUESTS,
-    DEFAULT_DAYS, DEFAULT_SEED as VISIT_DEFAULT_SEED, DEFAULT_SLOTS_PER_VISIT, DayGenerationStats,
-    GeneratedImpression, ParallelAdServingTarget, RNG_STREAM, VisitGenerator, VisitGeneratorConfig,
-    VisitGeneratorSpec, visit_generator_spec,
+    DEFAULT_DAYS, DEFAULT_SEED as VISIT_DEFAULT_SEED, DEFAULT_SLOTS_PER_VISIT,
+    DEFAULT_WEEKEND_VISIT_DROP_RATE, DayGenerationStats, GeneratedImpression,
+    ParallelAdServingTarget, RNG_STREAM, VisitGenerator, VisitGeneratorConfig, VisitGeneratorSpec,
+    compute_daily_quotas, daily_requests_for_sim_day, visit_generator_spec,
 };

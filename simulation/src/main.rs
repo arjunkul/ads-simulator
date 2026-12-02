@@ -8,7 +8,8 @@ use std::{
 use ads_marketplace_simulation::{
     BiddingStrategy, Config, DEFAULT_BATCH_SIZE, DEFAULT_BIDDING, DEFAULT_CPC_CENTS,
     DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING,
-    DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL,
+    DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
+    DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
     PacingStrategy, RankerStrategy, Report, RetrievalStrategy, ScoringStrategy, WorldModel,
     run_with_log_dir,
 };
@@ -62,6 +63,12 @@ struct Args {
     /// Click-oracle world model (`world-model-v0`/`v0` or `world-model-v1`/`v1`).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
+    /// Fractional visit-rate drop on weekends (Saturday/Sunday) in [0.0, 1.0) (default 0.25 = 25% lower).
+    #[arg(long, default_value_t = DEFAULT_WEEKEND_VISIT_DROP_RATE)]
+    weekend_visit_drop_rate: f64,
+    /// Fractional CTR-mean drop on weekends (Saturday/Sunday) in [0.0, 1.0] (default 0.20 = 20% lower).
+    #[arg(long, default_value_t = DEFAULT_WEEKEND_CTR_DROP_RATE)]
+    weekend_ctr_drop_rate: f64,
     /// Number of visitor requests executed in parallel per batch before updating statistics (default 1000; 1 = sequential).
     #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
     batch_size: usize,
@@ -98,6 +105,8 @@ fn run_with_args(args: Args) -> Result<(), Box<dyn Error>> {
             bidding: args.bidding,
             slate_size: args.slate_size,
             world_model: args.world_model,
+            weekend_visit_drop_rate: args.weekend_visit_drop_rate,
+            weekend_ctr_drop_rate: args.weekend_ctr_drop_rate,
             batch_size: args.batch_size,
             threads: args.threads,
         },

@@ -294,7 +294,8 @@ pub fn build_catalog() -> SimulatorCatalog {
                 param("default_days", "Simulation Horizon", visit.default_days, "days"),
                 param("default_slots_per_visit", "Ad Slots / Visitor", visit.default_slots_per_visit, "slots / visit"),
                 param("default_batch_size", "Parallel Batch Size", visit.default_batch_size, "requests / batch"),
-                param("default_daily_requests", "Default Daily Ad Requests", visit.default_daily_requests, "requests/day"),
+                param("default_daily_requests", "Default Weekday Ad Requests", visit.default_daily_requests, "requests/day"),
+                param("default_weekend_visit_drop_rate", "Weekend Visit Rate Drop", format!("-{:.0}% ({:.2}x on Sat/Sun)", visit.default_weekend_visit_drop_rate * 100.0, 1.0 - visit.default_weekend_visit_drop_rate), "rate"),
                 param("rng_stream", "Visit Arrival RNG Stream", format!("ChaCha8 Stream {}", visit.rng_stream), "stream"),
                 param("timestamp_rng_stream", "Monotonic Timestamp RNG Stream", format!("ChaCha8 Stream {}", visit.timestamp_rng_stream), "stream"),
                 param("default_seed", "Default Seed", visit.default_seed, "u64"),
@@ -302,7 +303,8 @@ pub fn build_catalog() -> SimulatorCatalog {
             features: vec![
                 feat("Preference-Independent Visit Arrivals & Single-Slot Boundary", "Samples visiting users uniformly on Stream 1, produces 1 ad slot per visitor (accepting at most a single ad per request), and sends only user_id to AdServingTarget::serve_ads(user_id)."),
                 feat("Monotonic PST Diurnal Intraday Arrival Schedule", "Unconditionally generates monotonically non-decreasing split-normal PST visit timestamps (Stream 5, peaking at 08:00 PST and tapering off around 18:00 PST) upstream of and independent of any downstream ad-server algorithm."),
-                feat("Dual Request & Target Quota Modes", "Supports natural visit request streams (12,000 req/day = 12k impressions/day at 1 slot/visitor) or exact 30-day impression quotas."),
+                feat("Weekday/Weekend Seasonality (Jan 1–30, 2026 Calendar)", "Tracks calendar Weekday (Jan 1 = Thu; 22 weekdays, 8 weekend days) and lowers Saturday/Sunday visit volume by 25% in both natural mode (12,000 -> 9,000 req/day) and proportionally weighted target-quota mode."),
+                feat("Dual Request & Target Quota Modes", "Supports natural visit request streams (336k impressions over 30 days at 1 slot/visitor) or exact 30-day impression quotas with weekday/weekend weighting."),
                 feat("Standalone CLI Binary & Unreachable Quota Guard", "visit-generator CLI produces standalone JSON slates directly from marketplace users/categories and AdServer, and fails cleanly when budgets deplete."),
             ],
             gaps_and_simplifications: vec![
@@ -315,7 +317,7 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "world-generator".into(),
             stage: "World Generation".into(),
             source_files: vec!["world-generator/src/user_activity_oracle.rs".into()],
-            summary: "Assigns each shopper 5 unique preferred categories (Stream 3 + score_preference) and evaluates visitor clicks via selectable world models: world-model-v0 (binary 4% / 0%) or world-model-v1 (hierarchical static shifts + varying per-impression noise per retail group, category, and advertiser combo).".into(),
+            summary: "Assigns each shopper 5 unique preferred categories (Stream 3 + score_preference) and evaluates visitor clicks via selectable world models: world-model-v0 (binary 4% / 0%) or world-model-v1 (hierarchical static shifts + varying per-impression noise per retail group, category, and advertiser combo), with 20% lower CTR means on weekends.".into(),
             parameters: vec![
                 param("default_world_model", "Default World Model", oracle.default_world_model.as_str(), "model"),
                 param(
@@ -335,11 +337,12 @@ pub fn build_catalog() -> SimulatorCatalog {
                 param("world_model_rng_stream", "World Model v1 Param RNG Stream", format!("ChaCha8 Stream {}", oracle.world_model_rng_stream), "stream"),
                 param("max_click_probability", "Preferred-Category Base Click Probability", format!("{} ({:.1}%)", oracle.max_click_probability, max_ctr_pct), "probability"),
                 param("v1_non_preferred_base_ctr", "v1 Non-Preferred Base CTR", format!("{} ({:.2}%)", oracle.v1_non_preferred_base_ctr, oracle.v1_non_preferred_base_ctr * 100.0), "probability"),
+                param("default_weekend_ctr_drop_rate", "Weekend CTR Mean Drop", format!("-{:.0}% ({:.2}x on Sat/Sun)", oracle.default_weekend_ctr_drop_rate * 100.0, 1.0 - oracle.default_weekend_ctr_drop_rate), "rate"),
             ],
             features: vec![
                 feat("Unique Shopper Preferred Categories", "generate_user_preferences assigns 5 distinct preferred categories per shopper on Stream 3 with binary score_preference(profile, item)."),
-                feat("World Model v0 (Binary Category Oracle)", "Baseline click oracle evaluating visitor clicks on Stream 2 (4% on preferred categories, 0% otherwise) while remaining hidden from AdServer."),
-                feat("World Model v1 (Noisy Hierarchical Oracle)", "Injects seeded static logit CTR shifts and varying per-impression Gaussian logit noise per retail group, category, and (advertiser, category) combo on Stream 4 + Stream 2, with noisy non-zero background CTR on non-preferred categories."),
+                feat("World Model v0 (Binary Category Oracle)", "Baseline click oracle evaluating visitor clicks on Stream 2 (4% on preferred categories, 0% otherwise; reduced 20% on weekends) while remaining hidden from AdServer."),
+                feat("World Model v1 (Noisy Hierarchical Oracle)", "Injects seeded static logit CTR shifts and varying per-impression Gaussian logit noise per retail group, category, and (advertiser, category) combo on Stream 4 + Stream 2, with noisy non-zero background CTR and 20% lower CTR means on weekends."),
             ],
             gaps_and_simplifications: vec![
                 "User category preferences stay static over 30 days without price sensitivity, recency, or ad fatigue.".into(),

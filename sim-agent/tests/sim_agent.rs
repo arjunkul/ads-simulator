@@ -156,8 +156,8 @@ fn cli_natural_replay_produces_r1_baseline_artifacts() {
         serde_json::from_str(&fs::read_to_string(out_dir.join(TIMESERIES_JSON_FILENAME)).unwrap())
             .unwrap();
     assert_eq!(ts.config.impressions, None);
-    assert_eq!(ts.summary.total_impressions, 360_000);
-    assert!(ts.summary.total_clicks > 500 && ts.summary.total_clicks < 1_000);
+    assert_eq!(ts.summary.total_impressions, 336_000);
+    assert!(ts.summary.total_clicks > 400 && ts.summary.total_clicks < 1_000);
     assert_eq!(ts.summary.total_spend_cents, ts.summary.total_clicks * 100);
 
     let svg = fs::read_to_string(out_dir.join(BUDGET_PLOT_SVG_FILENAME)).unwrap();

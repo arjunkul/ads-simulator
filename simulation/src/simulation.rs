@@ -34,9 +34,11 @@ use tempfile::TempDir;
 use world_generator::{
     CLICK_RNG_STREAM as WORLD_CLICK_RNG_STREAM, DEFAULT_BATCH_SIZE as WORLD_DEFAULT_BATCH_SIZE,
     DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT,
+    DEFAULT_WEEKEND_CTR_DROP_RATE as WORLD_DEFAULT_WEEKEND_CTR_DROP_RATE,
+    DEFAULT_WEEKEND_VISIT_DROP_RATE as WORLD_DEFAULT_WEEKEND_VISIT_DROP_RATE,
     DEFAULT_WORLD_MODEL as WORLD_DEFAULT_WORLD_MODEL, Item,
     MAX_CLICK_PROBABILITY as WORLD_MAX_CLICK_PROBABILITY, Marketplace, VisitGenerator,
-    VisitGeneratorConfig, WorldModel,
+    VisitGeneratorConfig, Weekday, WorldModel,
 };
 
 pub const SCHEMA_VERSION: u32 = SERVER_SCHEMA_VERSION;
@@ -54,6 +56,8 @@ pub const DEFAULT_PACING: PacingStrategy = SERVER_DEFAULT_PACING;
 pub const DEFAULT_BIDDING: BiddingStrategy = SERVER_DEFAULT_BIDDING;
 pub const DEFAULT_SLATE_SIZE: usize = R1_SLATE_SIZE;
 pub const DEFAULT_BATCH_SIZE: usize = WORLD_DEFAULT_BATCH_SIZE;
+pub const DEFAULT_WEEKEND_VISIT_DROP_RATE: f64 = WORLD_DEFAULT_WEEKEND_VISIT_DROP_RATE;
+pub const DEFAULT_WEEKEND_CTR_DROP_RATE: f64 = WORLD_DEFAULT_WEEKEND_CTR_DROP_RATE;
 pub const DEFAULT_WORLD_MODEL: WorldModel = WORLD_DEFAULT_WORLD_MODEL;
 pub const CLICK_RNG_STREAM: u64 = WORLD_CLICK_RNG_STREAM;
 
@@ -71,6 +75,14 @@ const fn default_slate_size() -> usize {
 
 const fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
+}
+
+const fn default_weekend_visit_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_VISIT_DROP_RATE
+}
+
+const fn default_weekend_ctr_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_CTR_DROP_RATE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,6 +108,10 @@ pub struct SimulationSpec {
     #[serde(default = "default_batch_size")]
     pub default_batch_size: usize,
     pub default_daily_requests: usize,
+    #[serde(default = "default_weekend_visit_drop_rate")]
+    pub default_weekend_visit_drop_rate: f64,
+    #[serde(default = "default_weekend_ctr_drop_rate")]
+    pub default_weekend_ctr_drop_rate: f64,
     #[serde(default)]
     pub default_world_model: WorldModel,
 }
@@ -119,11 +135,13 @@ pub const fn simulation_spec() -> SimulationSpec {
         default_slate_size: DEFAULT_SLATE_SIZE,
         default_batch_size: DEFAULT_BATCH_SIZE,
         default_daily_requests: DEFAULT_DAILY_REQUESTS,
+        default_weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+        default_weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
         default_world_model: DEFAULT_WORLD_MODEL,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     pub seed: u64,
     /// Optional fixed per-campaign budget in cents (`None` randomizes each campaign across
@@ -150,6 +168,12 @@ pub struct Config {
     pub slate_size: usize,
     #[serde(default)]
     pub world_model: WorldModel,
+    /// Fractional visit-rate drop on weekends (Saturday/Sunday) in `[0.0, 1.0)` (default `0.25`).
+    #[serde(default = "default_weekend_visit_drop_rate")]
+    pub weekend_visit_drop_rate: f64,
+    /// Fractional CTR-mean drop on weekends (Saturday/Sunday) in `[0.0, 1.0]` (default `0.20`).
+    #[serde(default = "default_weekend_ctr_drop_rate")]
+    pub weekend_ctr_drop_rate: f64,
     /// Number of visitor requests processed in parallel per batch before updating statistics
     /// (default: `1_000`; set to `1` for strictly sequential 1-by-1 execution).
     #[serde(default = "default_batch_size")]
@@ -189,6 +213,8 @@ impl Default for Config {
             bidding: DEFAULT_BIDDING,
             slate_size: DEFAULT_SLATE_SIZE,
             world_model: DEFAULT_WORLD_MODEL,
+            weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+            weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
             batch_size: DEFAULT_BATCH_SIZE,
             threads: None,
         }
@@ -301,6 +327,10 @@ pub struct Summary {
 pub struct Day {
     pub day: usize,
     #[serde(default)]
+    pub weekday: Weekday,
+    #[serde(default)]
+    pub is_weekend: bool,
+    #[serde(default)]
     pub ad_requests: u64,
     pub opportunities: u64,
     pub no_matching_category: u64,
@@ -309,7 +339,7 @@ pub struct Day {
     pub activity: Activity,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report<'a> {
     pub schema_version: u32,
     pub currency: &'a str,
@@ -320,7 +350,7 @@ pub struct Report<'a> {
     pub campaigns: Vec<Campaign<'a>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OwnedReport {
     pub schema_version: u32,
     pub currency: String,
@@ -603,6 +633,8 @@ pub fn run_with_log_dir<'a>(
             batch_size: config.batch_size,
             threads: config.threads,
             daily_requests: DEFAULT_DAILY_REQUESTS,
+            weekend_visit_drop_rate: config.weekend_visit_drop_rate,
+            weekend_ctr_drop_rate: config.weekend_ctr_drop_rate,
             target_impressions: config.impressions,
             max_click_probability: MAX_CLICK_PROBABILITY,
             world_model: config.world_model,
@@ -741,6 +773,8 @@ pub fn run_with_log_dir<'a>(
 
         let daily = Day {
             day,
+            weekday: day_stats.weekday,
+            is_weekend: day_stats.is_weekend,
             ad_requests: day_stats.ad_requests,
             opportunities: day_stats.opportunities,
             no_matching_category: 0,
@@ -896,6 +930,8 @@ mod tests {
             bidding: BiddingStrategy::Basebid,
             slate_size: R1_SLATE_SIZE,
             world_model: super::DEFAULT_WORLD_MODEL,
+            weekend_visit_drop_rate: super::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+            weekend_ctr_drop_rate: super::DEFAULT_WEEKEND_CTR_DROP_RATE,
             batch_size: super::DEFAULT_BATCH_SIZE,
             threads: None,
         };
@@ -947,10 +983,16 @@ mod tests {
                 .all(|ads| ads.len() == CAMPAIGNS_PER_ADVERTISER)
         );
 
+        let expected_quotas = world_generator::compute_daily_quotas(
+            1_000_000,
+            DAYS,
+            super::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+        );
         for (i, day) in report.days.iter().enumerate() {
             assert_eq!(day.day, i + 1);
-            let quota = if i < 10 { 33_334 } else { 33_333 };
-            assert_eq!(day.activity.impressions, quota);
+            assert_eq!(day.weekday, super::Weekday::from_sim_day(i + 1));
+            assert_eq!(day.is_weekend, day.weekday.is_weekend());
+            assert_eq!(day.activity.impressions, expected_quotas[i]);
             assert_eq!(
                 day.activity.impressions + day.insufficient_budget + day.no_matching_category,
                 day.opportunities
@@ -1007,7 +1049,16 @@ mod tests {
             ..Config::default()
         };
         let report = run(&marketplace, config).unwrap();
-        let expected_requests = (super::DEFAULT_DAILY_REQUESTS * DAYS) as u64;
+        let expected_requests: u64 = (1..=DAYS)
+            .map(|day| {
+                world_generator::daily_requests_for_sim_day(
+                    day,
+                    super::DEFAULT_DAILY_REQUESTS,
+                    super::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+                ) as u64
+            })
+            .sum();
+        assert_eq!(expected_requests, 336_000);
         assert_eq!(report.summary.ad_requests, expected_requests);
         assert_eq!(report.summary.opportunities, expected_requests);
         assert_eq!(report.summary.activity, Activity::default());
@@ -1044,6 +1095,8 @@ mod tests {
                 bidding: BiddingStrategy::Basebid,
                 slate_size: R1_SLATE_SIZE,
                 world_model: super::DEFAULT_WORLD_MODEL,
+                weekend_visit_drop_rate: super::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+                weekend_ctr_drop_rate: super::DEFAULT_WEEKEND_CTR_DROP_RATE,
                 batch_size: super::DEFAULT_BATCH_SIZE,
                 threads: None,
             }
@@ -1084,8 +1137,8 @@ mod tests {
     fn owned_report_round_trips_natural_mode_json() {
         let marketplace = generate_marketplace(42);
         let report = run(&marketplace, Config::default()).unwrap();
-        assert_eq!(report.summary.ad_requests, 360_000);
-        assert_eq!(report.summary.activity.impressions, 360_000);
+        assert_eq!(report.summary.ad_requests, 336_000);
+        assert_eq!(report.summary.activity.impressions, 336_000);
         let borrowed_json = serde_json::to_string(&report).unwrap();
         let owned = report.to_owned_report();
         let owned_json = serde_json::to_string(&owned).unwrap();

@@ -1036,8 +1036,11 @@ mod tests {
             .map(|day| {
                 let daily = if day == 30 { 4_166_680 } else { 4_166_666 };
                 let cum = (day as u64) * 4_166_666 + if day == 30 { 14 } else { 0 };
+                let weekday = crate::Weekday::from_sim_day(day);
                 DailyBudgetPoint {
                     day,
+                    weekday,
+                    is_weekend: weekday.is_weekend(),
                     impressions: 500_000,
                     clicks: 10_000,
                     daily_spend_cents: daily,
@@ -1068,6 +1071,8 @@ mod tests {
                 bidding: crate::DEFAULT_BIDDING,
                 slate_size: crate::DEFAULT_SLATE_SIZE,
                 world_model: crate::DEFAULT_WORLD_MODEL,
+                weekend_visit_drop_rate: crate::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+                weekend_ctr_drop_rate: crate::DEFAULT_WEEKEND_CTR_DROP_RATE,
             },
             strategy: crate::StrategyProfile::default(),
             summary: BudgetSummary {
@@ -1103,8 +1108,11 @@ mod tests {
                 .map(|day| {
                     let daily = (day as u64) * 500;
                     let cum = (1..=day).map(|d| (d as u64) * 500).sum::<u64>();
+                    let weekday = crate::Weekday::from_sim_day(day);
                     DailyBudgetPoint {
                         day,
+                        weekday,
+                        is_weekend: weekday.is_weekend(),
                         impressions: 1_000,
                         clicks: day as u64 * 5,
                         daily_spend_cents: daily,
@@ -1138,6 +1146,8 @@ mod tests {
                     bidding: crate::DEFAULT_BIDDING,
                     slate_size: crate::DEFAULT_SLATE_SIZE,
                     world_model: crate::DEFAULT_WORLD_MODEL,
+                    weekend_visit_drop_rate: crate::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+                    weekend_ctr_drop_rate: crate::DEFAULT_WEEKEND_CTR_DROP_RATE,
                 },
                 strategy: crate::StrategyProfile::default(),
                 summary: BudgetSummary {

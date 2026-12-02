@@ -15,7 +15,8 @@ pub use agent::{
     BudgetTimeSeries, CURRENCY, DAYS, DEFAULT_BATCH_SIZE, DEFAULT_BIDDING, DEFAULT_CPC_CENTS,
     DEFAULT_IMPRESSIONS, DEFAULT_MARKETPLACE_SEED, DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS,
     DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_OUTPUT_DIR, DEFAULT_PACING, DEFAULT_RANKER,
-    DEFAULT_RETRIEVAL, DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL,
+    DEFAULT_RETRIEVAL, DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
+    DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
     DailyBudgetPoint, Error, RunArtifacts, RunResult, SCHEMA_VERSION, SIMULATION_REPORT_FILENAME,
     TIMESERIES_CSV_FILENAME, TIMESERIES_JSON_FILENAME, TimeSeriesConfig, audit_report,
     build_budget_timeseries, export_artifacts, load_timeseries_from_path, render_timeseries_csv,
@@ -23,7 +24,7 @@ pub use agent::{
 };
 pub use plot::render_budget_svg;
 pub use simulation_analyzer::{SimulationAnalysis, analyze_report, render_text_summary};
-pub use world_generator::WorldModel;
+pub use world_generator::{Weekday, WorldModel};
 
 /// Compiled specification, defaults, outputs, and capabilities of the `sim-agent` crate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -16,11 +16,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::marketplace::Marketplace;
 use crate::thread_pool::{BatchThreadPool, default_thread_count};
-use crate::timestamp::{MonotonicPstTimestampStream, PstTimestamp, TIMESTAMP_RNG_STREAM};
+use crate::timestamp::{MonotonicPstTimestampStream, PstTimestamp, TIMESTAMP_RNG_STREAM, Weekday};
 use crate::user_activity_oracle::{
-    CLICK_RNG_STREAM, DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY,
-    PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile, WorldModel,
-    WorldModelV1Params, generate_user_preferences,
+    CLICK_RNG_STREAM, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL, INTEREST_COUNT,
+    MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
+    WorldModel, WorldModelV1Params, generate_user_preferences,
 };
 
 pub const DEFAULT_DAYS: usize = 30;
@@ -30,9 +30,12 @@ pub const DEFAULT_SLOTS_PER_VISIT: usize = 1;
 /// Default number of visitor requests processed in parallel per batch before updating campaign
 /// budgets, pacing ledgers, and impression/click statistics.
 pub const DEFAULT_BATCH_SIZE: usize = 1_000;
-/// Default number of ad-server requests issued per day when no impression target is specified.
-/// With 1 slot per visitor, 12,000 requests/day produces 12,000 impressions/day (360,000 over 30 days).
+/// Default number of ad-server requests issued on a weekday when no impression target is specified.
+/// Weekends (Saturday/Sunday) scale down by [`DEFAULT_WEEKEND_VISIT_DROP_RATE`] (25% -> 9,000/day),
+/// producing 336,000 natural impressions across 30 days (22 weekdays × 12,000 + 8 weekend days × 9,000).
 pub const DEFAULT_DAILY_REQUESTS: usize = 12_000;
+/// Default fractional reduction in visit arrival rate on weekends (Saturday/Sunday): 25% lower (`0.75x`).
+pub const DEFAULT_WEEKEND_VISIT_DROP_RATE: f64 = 0.25;
 pub const DEFAULT_SEED: u64 = 42;
 /// ChaCha8 RNG stream for preference-independent visit arrivals.
 pub const RNG_STREAM: u64 = 1;
@@ -49,6 +52,76 @@ const fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
 }
 
+const fn default_weekend_visit_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_VISIT_DROP_RATE
+}
+
+const fn default_weekend_ctr_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_CTR_DROP_RATE
+}
+
+/// Apportion `target` impressions across `1..=days` proportionally to each day's weekday/weekend
+/// visit weight (`1.0` on weekdays, `1.0 - weekend_visit_drop_rate` on weekends) using Hamilton
+/// largest-remainder rounding so the sum across all days equals exact `target`.
+pub fn compute_daily_quotas(target: u64, days: usize, weekend_visit_drop_rate: f64) -> Vec<u64> {
+    if days == 0 {
+        return Vec::new();
+    }
+    if weekend_visit_drop_rate <= 0.0 {
+        let days_u64 = days as u64;
+        return (1..=days)
+            .map(|day| target / days_u64 + u64::from(day as u64 <= target % days_u64))
+            .collect();
+    }
+    let weights: Vec<f64> = (1..=days)
+        .map(|day| {
+            if Weekday::from_sim_day(day).is_weekend() {
+                1.0 - weekend_visit_drop_rate
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    let total_weight: f64 = weights.iter().sum();
+    let mut quotas = Vec::with_capacity(days);
+    let mut remainders = Vec::with_capacity(days);
+    let mut allocated = 0u64;
+    for (idx, &w) in weights.iter().enumerate() {
+        let exact = (target as f64) * (w / total_weight);
+        let floor = (exact.floor() as u64).min(target.saturating_sub(allocated));
+        quotas.push(floor);
+        remainders.push((idx, exact - floor as f64));
+        allocated += floor;
+    }
+    let leftover = (target - allocated) as usize;
+    remainders.sort_by(|&(idx_a, rem_a), &(idx_b, rem_b)| {
+        if (rem_a - rem_b).abs() <= 1e-12 {
+            idx_a.cmp(&idx_b)
+        } else {
+            rem_b.total_cmp(&rem_a)
+        }
+    });
+    for &(idx, _) in remainders.iter().take(leftover) {
+        quotas[idx] += 1;
+    }
+    quotas
+}
+
+/// Compute natural-mode request count for 1-based `day` given weekday `daily_requests` and
+/// `weekend_visit_drop_rate`.
+#[inline]
+pub fn daily_requests_for_sim_day(
+    day: usize,
+    daily_requests: usize,
+    weekend_visit_drop_rate: f64,
+) -> usize {
+    if Weekday::from_sim_day(day).is_weekend() {
+        ((daily_requests as f64) * (1.0 - weekend_visit_drop_rate)).round() as usize
+    } else {
+        daily_requests
+    }
+}
+
 /// Compiled specification of the `visit_generator` module inside `world-generator`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisitGeneratorSpec {
@@ -60,6 +133,8 @@ pub struct VisitGeneratorSpec {
     pub default_slots_per_visit: usize,
     pub default_batch_size: usize,
     pub default_daily_requests: usize,
+    pub default_weekend_visit_drop_rate: f64,
+    pub default_weekend_ctr_drop_rate: f64,
     pub default_seed: u64,
     pub default_world_model: WorldModel,
     pub interest_count: usize,
@@ -82,6 +157,8 @@ pub fn visit_generator_spec() -> VisitGeneratorSpec {
         default_slots_per_visit: DEFAULT_SLOTS_PER_VISIT,
         default_batch_size: DEFAULT_BATCH_SIZE,
         default_daily_requests: DEFAULT_DAILY_REQUESTS,
+        default_weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+        default_weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
         default_seed: DEFAULT_SEED,
         default_world_model: DEFAULT_WORLD_MODEL,
         interest_count: INTEREST_COUNT,
@@ -174,6 +251,14 @@ pub struct VisitGeneratorConfig {
     #[serde(default)]
     pub threads: Option<usize>,
     pub daily_requests: usize,
+    /// Fractional reduction in visit arrival rate on weekends (Saturday/Sunday), in `[0.0, 1.0)`.
+    /// Defaults to `0.25` (25% lower visit rate on weekends).
+    #[serde(default = "default_weekend_visit_drop_rate")]
+    pub weekend_visit_drop_rate: f64,
+    /// Fractional reduction in visitor CTR means on weekends (Saturday/Sunday), in `[0.0, 1.0]`.
+    /// Defaults to `0.20` (20% lower CTR means on weekends).
+    #[serde(default = "default_weekend_ctr_drop_rate")]
+    pub weekend_ctr_drop_rate: f64,
     pub target_impressions: Option<u64>,
     pub max_click_probability: f64,
     #[serde(default)]
@@ -190,6 +275,8 @@ impl Default for VisitGeneratorConfig {
             batch_size: DEFAULT_BATCH_SIZE,
             threads: None,
             daily_requests: DEFAULT_DAILY_REQUESTS,
+            weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+            weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
             target_impressions: None,
             max_click_probability: MAX_CLICK_PROBABILITY,
             world_model: DEFAULT_WORLD_MODEL,
@@ -217,6 +304,18 @@ impl<A> GeneratedImpression<A> {
     pub fn timestamp(&self) -> PstTimestamp {
         PstTimestamp::new(self.day, self.second_of_day)
     }
+
+    /// Return the visit's calendar [`Weekday`].
+    #[inline]
+    pub const fn weekday(&self) -> Weekday {
+        Weekday::from_sim_day(self.day)
+    }
+
+    /// True if this visit occurred on a weekend (Saturday or Sunday).
+    #[inline]
+    pub const fn is_weekend(&self) -> bool {
+        self.weekday().is_weekend()
+    }
 }
 
 /// Compact zero-allocation impression record emitted during batch commits in
@@ -239,6 +338,18 @@ impl BatchImpressionEvent {
     pub fn timestamp(&self) -> PstTimestamp {
         PstTimestamp::new(self.day, self.second_of_day)
     }
+
+    /// Return the visit's calendar [`Weekday`].
+    #[inline]
+    pub const fn weekday(&self) -> Weekday {
+        Weekday::from_sim_day(self.day)
+    }
+
+    /// True if this visit occurred on a weekend (Saturday or Sunday).
+    #[inline]
+    pub const fn is_weekend(&self) -> bool {
+        self.weekday().is_weekend()
+    }
 }
 
 /// Aggregate counters produced by running one day of visit generation, slot serving, and
@@ -246,6 +357,10 @@ impl BatchImpressionEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DayGenerationStats {
     pub day: usize,
+    #[serde(default)]
+    pub weekday: Weekday,
+    #[serde(default)]
+    pub is_weekend: bool,
     pub ad_requests: u64,
     pub opportunities: u64,
     pub insufficient_budget: u64,
@@ -276,11 +391,42 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, message.into())
 }
 
+fn validate_visit_config(config: &VisitGeneratorConfig) -> Result<(), Error> {
+    if config.days == 0 {
+        return Err(invalid("days must be positive"));
+    }
+    if config.slots_per_visit == 0 {
+        return Err(invalid("slots_per_visit must be positive"));
+    }
+    if config.batch_size == 0 {
+        return Err(invalid("batch_size must be positive"));
+    }
+    if let Some(0) = config.threads {
+        return Err(invalid("threads must be positive"));
+    }
+    if !config.weekend_visit_drop_rate.is_finite()
+        || !(0.0..1.0).contains(&config.weekend_visit_drop_rate)
+    {
+        return Err(invalid(
+            "weekend_visit_drop_rate must be finite and within [0.0, 1.0)",
+        ));
+    }
+    if !config.weekend_ctr_drop_rate.is_finite()
+        || !(0.0..=1.0).contains(&config.weekend_ctr_drop_rate)
+    {
+        return Err(invalid(
+            "weekend_ctr_drop_rate must be finite and within [0.0, 1.0]",
+        ));
+    }
+    Ok(())
+}
+
 /// Visit generator driving preference-independent shopper arrivals, ad-slot requests against an
 /// [`AdServingTarget`], and click evaluation via [`UserActivityOracle`].
 pub struct VisitGenerator {
     user_activity_oracle: UserActivityOracle,
     config: VisitGeneratorConfig,
+    daily_quotas: Option<Vec<u64>>,
     rng: ChaCha8Rng,
     thread_pool: BatchThreadPool,
     batch_single_buf: Vec<BatchSingleSlot>,
@@ -295,18 +441,7 @@ impl VisitGenerator {
         marketplace: &Marketplace,
         config: VisitGeneratorConfig,
     ) -> Result<Self, Error> {
-        if config.days == 0 {
-            return Err(invalid("days must be positive"));
-        }
-        if config.slots_per_visit == 0 {
-            return Err(invalid("slots_per_visit must be positive"));
-        }
-        if config.batch_size == 0 {
-            return Err(invalid("batch_size must be positive"));
-        }
-        if let Some(0) = config.threads {
-            return Err(invalid("threads must be positive"));
-        }
+        validate_visit_config(&config)?;
         let pref_seed = config.preference_seed.unwrap_or(config.seed);
         let user_activity_oracle = UserActivityOracle::from_marketplace(
             marketplace,
@@ -314,7 +449,11 @@ impl VisitGenerator {
             config.seed,
             config.max_click_probability,
             config.world_model,
-        )?;
+        )?
+        .with_weekend_ctr_drop_rate(config.weekend_ctr_drop_rate)?;
+        let daily_quotas = config
+            .target_impressions
+            .map(|target| compute_daily_quotas(target, config.days, config.weekend_visit_drop_rate));
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
         rng.set_stream(RNG_STREAM);
         let num_threads = config.threads.unwrap_or_else(default_thread_count);
@@ -322,6 +461,7 @@ impl VisitGenerator {
         Ok(Self {
             user_activity_oracle,
             config,
+            daily_quotas,
             rng,
             thread_pool: BatchThreadPool::new(num_threads),
             batch_single_buf: Vec::new(),
@@ -363,25 +503,18 @@ impl VisitGenerator {
         config: VisitGeneratorConfig,
         v1_params: Option<WorldModelV1Params>,
     ) -> Result<Self, Error> {
-        if config.days == 0 {
-            return Err(invalid("days must be positive"));
-        }
-        if config.slots_per_visit == 0 {
-            return Err(invalid("slots_per_visit must be positive"));
-        }
-        if config.batch_size == 0 {
-            return Err(invalid("batch_size must be positive"));
-        }
-        if let Some(0) = config.threads {
-            return Err(invalid("threads must be positive"));
-        }
+        validate_visit_config(&config)?;
         let user_activity_oracle = UserActivityOracle::with_world_model(
             profiles,
             config.seed,
             config.max_click_probability,
             config.world_model,
             v1_params,
-        )?;
+        )?
+        .with_weekend_ctr_drop_rate(config.weekend_ctr_drop_rate)?;
+        let daily_quotas = config
+            .target_impressions
+            .map(|target| compute_daily_quotas(target, config.days, config.weekend_visit_drop_rate));
 
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
         rng.set_stream(RNG_STREAM);
@@ -390,6 +523,7 @@ impl VisitGenerator {
         Ok(Self {
             user_activity_oracle,
             config,
+            daily_quotas,
             rng,
             thread_pool: BatchThreadPool::new(num_threads),
             batch_single_buf: Vec::new(),
@@ -418,6 +552,37 @@ impl VisitGenerator {
         self.user_activity_oracle.world_model()
     }
 
+    /// Configured fractional weekend visit-rate drop (`[0.0, 1.0)`).
+    pub fn weekend_visit_drop_rate(&self) -> f64 {
+        self.config.weekend_visit_drop_rate
+    }
+
+    /// Configured fractional weekend CTR mean drop (`[0.0, 1.0]`).
+    pub fn weekend_ctr_drop_rate(&self) -> f64 {
+        self.config.weekend_ctr_drop_rate
+    }
+
+    /// Multiplicative visit-rate factor for 1-based `day` (`1.0 - weekend_visit_drop_rate` on
+    /// Saturday/Sunday, `1.0` on weekdays).
+    #[inline]
+    pub fn visit_rate_multiplier(&self, day: usize) -> f64 {
+        if Weekday::from_sim_day(day).is_weekend() {
+            1.0 - self.config.weekend_visit_drop_rate
+        } else {
+            1.0
+        }
+    }
+
+    /// Natural-mode request count for 1-based `day` (scaled down on weekends).
+    #[inline]
+    pub fn daily_requests_for_day(&self, day: usize) -> usize {
+        daily_requests_for_sim_day(
+            day,
+            self.config.daily_requests,
+            self.config.weekend_visit_drop_rate,
+        )
+    }
+
     /// All visitor preference profiles owned by this generator's oracle.
     pub fn user_preferences(&self) -> &[UserPreferenceProfile] {
         self.user_activity_oracle.preferences()
@@ -433,12 +598,12 @@ impl VisitGenerator {
         &mut self.user_activity_oracle
     }
 
-    /// Return the daily impression quota for 1-based `day` when `target_impressions` is set.
+    /// Return the daily impression quota for 1-based `day` when `target_impressions` is set
+    /// (proportionally scaled down on weekends so total across all days hits exact target).
     pub fn daily_quota(&self, day: usize) -> Option<u64> {
-        self.config.target_impressions.map(|target| {
-            let days = self.config.days as u64;
-            target / days + u64::from(day as u64 <= target % days)
-        })
+        self.daily_quotas
+            .as_ref()
+            .and_then(|quotas| day.checked_sub(1).and_then(|idx| quotas.get(idx).copied()))
     }
 
     fn generate_request_indexed<T: AdServingTarget>(
@@ -489,16 +654,21 @@ impl VisitGenerator {
             )));
         }
         ad_server.set_day(day)?;
+        self.user_activity_oracle.set_day(day);
 
+        let weekday = Weekday::from_sim_day(day);
         let quota = self.daily_quota(day);
+        let daily_requests = self.daily_requests_for_day(day);
         let slots_per_visit = self.config.slots_per_visit;
         let expected_visits = match quota {
-            None => self.config.daily_requests as u64,
+            None => daily_requests as u64,
             Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
         };
         let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
         let mut stats = DayGenerationStats {
             day,
+            weekday,
+            is_weekend: weekday.is_weekend(),
             ..DayGenerationStats::default()
         };
 
@@ -507,7 +677,7 @@ impl VisitGenerator {
                 if self.user_activity_oracle.user_count() == 0 {
                     return Ok(stats);
                 }
-                for _ in 0..self.config.daily_requests {
+                for _ in 0..daily_requests {
                     let second_of_day = ts_stream.next_second_of_day();
                     ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
@@ -638,17 +808,21 @@ impl VisitGenerator {
             )));
         }
         ad_server.set_day(day)?;
+        self.user_activity_oracle.set_day(day);
 
         if self.config.batch_size <= 1 {
             return self.run_day_sequential_indexed(day, ad_server, on_impression);
         }
 
+        let weekday = Weekday::from_sim_day(day);
         let quota = self.daily_quota(day);
         let slots_per_visit = self.config.slots_per_visit;
         let batch_size = self.config.batch_size;
         let user_count = self.user_activity_oracle.user_count();
         let mut stats = DayGenerationStats {
             day,
+            weekday,
+            is_weekend: weekday.is_weekend(),
             ..DayGenerationStats::default()
         };
 
@@ -688,15 +862,19 @@ impl VisitGenerator {
         T: ParallelAdServingTarget,
         F: FnMut(&BatchImpressionEvent),
     {
+        let weekday = Weekday::from_sim_day(day);
         let quota = self.daily_quota(day);
+        let daily_requests = self.daily_requests_for_day(day);
         let slots_per_visit = self.config.slots_per_visit;
         let expected_visits = match quota {
-            None => self.config.daily_requests as u64,
+            None => daily_requests as u64,
             Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
         };
         let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
         let mut stats = DayGenerationStats {
             day,
+            weekday,
+            is_weekend: weekday.is_weekend(),
             ..DayGenerationStats::default()
         };
 
@@ -705,7 +883,7 @@ impl VisitGenerator {
                 if self.user_activity_oracle.user_count() == 0 {
                     return Ok(stats);
                 }
-                for _ in 0..self.config.daily_requests {
+                for _ in 0..daily_requests {
                     let second_of_day = ts_stream.next_second_of_day();
                     ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
@@ -818,8 +996,9 @@ impl VisitGenerator {
     {
         let serve_rng_base = ad_server.serving_rng_base();
         let click_rng_base = self.user_activity_oracle.click_rng_base();
+        let daily_requests = self.daily_requests_for_day(day);
         let expected_visits = match quota {
-            None => self.config.daily_requests as u64,
+            None => daily_requests as u64,
             Some(target_for_day) => target_for_day,
         };
         let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
@@ -829,7 +1008,7 @@ impl VisitGenerator {
                 if user_count == 0 {
                     return Ok(());
                 }
-                let total_requests = self.config.daily_requests;
+                let total_requests = daily_requests;
                 let mut req_offset = 0usize;
                 while req_offset < total_requests {
                     let batch_len = (total_requests - req_offset).min(batch_size);
@@ -1059,8 +1238,9 @@ impl VisitGenerator {
     {
         let serve_rng_base = ad_server.serving_rng_base();
         let click_rng_base = self.user_activity_oracle.click_rng_base();
+        let daily_requests = self.daily_requests_for_day(day);
         let expected_visits = match quota {
-            None => self.config.daily_requests as u64,
+            None => daily_requests as u64,
             Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
         };
         let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
@@ -1071,7 +1251,7 @@ impl VisitGenerator {
                 if user_count == 0 {
                     return Ok(());
                 }
-                let total_requests = self.config.daily_requests;
+                let total_requests = daily_requests;
                 let mut req_offset = 0usize;
                 while req_offset < total_requests {
                     let batch_len = (total_requests - req_offset).min(batch_size);
@@ -1471,11 +1651,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(ad_server.last_requested_ads, Some(DEFAULT_SLOTS_PER_VISIT));
-        assert_eq!(ad_server.seen_seconds_of_day.len(), 34);
+        // Day 1 (Thursday) gets 36 impressions under 25% weekend weighting for target 1,000.
+        assert_eq!(ad_server.seen_seconds_of_day.len(), 36);
         assert!(ad_server.seen_seconds_of_day.windows(2).all(|w| w[0] <= w[1]));
         assert!(prev_second > 10 * 3_600);
-        assert_eq!(day1.impressions, 34);
-        assert_eq!(day1.ad_requests, 34);
+        assert_eq!(day1.impressions, 36);
+        assert_eq!(day1.ad_requests, 36);
+        assert_eq!(day1.weekday, crate::timestamp::Weekday::Thursday);
+        assert!(!day1.is_weekend);
 
         let mut empty_server = MockAdServer::new(1, 100, true);
         let mut gen2 = VisitGenerator::new(
@@ -1494,6 +1677,35 @@ mod tests {
         .unwrap();
         let err = gen2.run_day(1, &mut empty_server, |_| {}).unwrap_err();
         assert!(err.to_string().contains("cannot be reached on day 1"));
+    }
+
+    #[test]
+    fn weekend_lowers_visit_rate_and_quotas_proportionally() {
+        let mp = generate_marketplace(42);
+        let mut ad_server = MockAdServer::new(1, 100, false);
+        let mut gen_nat =
+            VisitGenerator::from_marketplace(&mp, VisitGeneratorConfig::default()).unwrap();
+
+        // Day 1 = Thu (weekday: 12,000), Day 3 = Sat (weekend: 9,000 = 25% drop).
+        let day1 = gen_nat.run_day(1, &mut ad_server, |_| {}).unwrap();
+        let day3 = gen_nat.run_day(3, &mut ad_server, |_| {}).unwrap();
+        assert_eq!(day1.weekday, crate::timestamp::Weekday::Thursday);
+        assert!(!day1.is_weekend);
+        assert_eq!(day1.impressions, 12_000);
+        assert_eq!(day3.weekday, crate::timestamp::Weekday::Saturday);
+        assert!(day3.is_weekend);
+        assert_eq!(day3.impressions, 9_000);
+
+        // Targeted 1,000,000 impressions across 30 days sums to exact 1,000,000 with 25% weekend drop.
+        let quotas = crate::visit_generator::compute_daily_quotas(
+            1_000_000,
+            30,
+            crate::visit_generator::DEFAULT_WEEKEND_VISIT_DROP_RATE,
+        );
+        assert_eq!(quotas.len(), 30);
+        assert_eq!(quotas.iter().sum::<u64>(), 1_000_000);
+        assert_eq!(quotas[0], 35_715); // Day 1 (Thu)
+        assert_eq!(quotas[2], 26_786); // Day 3 (Sat)
     }
 
     #[test]
@@ -1568,6 +1780,14 @@ mod tests {
         assert_eq!(spec.default_slots_per_visit, 1);
         assert_eq!(spec.default_batch_size, 1_000);
         assert_eq!(spec.default_daily_requests, 12_000);
+        assert_eq!(
+            spec.default_weekend_visit_drop_rate,
+            crate::visit_generator::DEFAULT_WEEKEND_VISIT_DROP_RATE
+        );
+        assert_eq!(
+            spec.default_weekend_ctr_drop_rate,
+            crate::user_activity_oracle::DEFAULT_WEEKEND_CTR_DROP_RATE
+        );
         assert_eq!(spec.default_days, 30);
     }
 }

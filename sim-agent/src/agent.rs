@@ -13,7 +13,8 @@ use ad_server::{
 };
 use ads_marketplace_simulation::{Activity, Config, OwnedReport, Report};
 use world_generator::{
-    DEFAULT_WORLD_MODEL as WORLD_DEFAULT_WORLD_MODEL, Marketplace, WorldModel, generate_marketplace,
+    DEFAULT_WORLD_MODEL as WORLD_DEFAULT_WORLD_MODEL, Marketplace, Weekday, WorldModel,
+    generate_marketplace,
 };
 use serde::{Deserialize, Serialize};
 use simulation_analyzer::{SimulationAnalysis, analyze_report};
@@ -53,6 +54,12 @@ pub const DEFAULT_BIDDING: BiddingStrategy = ads_marketplace_simulation::DEFAULT
 pub const DEFAULT_SLATE_SIZE: usize = R1_SLATE_SIZE;
 /// Default parallel batch size for statistics updates (`1_000` requests/batch).
 pub const DEFAULT_BATCH_SIZE: usize = ads_marketplace_simulation::DEFAULT_BATCH_SIZE;
+/// Default fractional weekend visit-rate drop (`0.25` = 25% lower on Saturday/Sunday).
+pub const DEFAULT_WEEKEND_VISIT_DROP_RATE: f64 =
+    ads_marketplace_simulation::DEFAULT_WEEKEND_VISIT_DROP_RATE;
+/// Default fractional weekend CTR-mean drop (`0.20` = 20% lower on Saturday/Sunday).
+pub const DEFAULT_WEEKEND_CTR_DROP_RATE: f64 =
+    ads_marketplace_simulation::DEFAULT_WEEKEND_CTR_DROP_RATE;
 /// Default click-oracle world model (`world-model-v0`).
 pub const DEFAULT_WORLD_MODEL: WorldModel = WORLD_DEFAULT_WORLD_MODEL;
 /// Default artifact output directory (`"output/sim-agent"`).
@@ -85,8 +92,16 @@ const fn default_batch_size() -> usize {
     DEFAULT_BATCH_SIZE
 }
 
+const fn default_weekend_visit_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_VISIT_DROP_RATE
+}
+
+const fn default_weekend_ctr_drop_rate() -> f64 {
+    DEFAULT_WEEKEND_CTR_DROP_RATE
+}
+
 /// Configuration for executing a 30-day `sim-agent` run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentConfig {
     /// Optional path to a Schema v1 `marketplace.json`. When `None`, generates in memory.
     pub marketplace_path: Option<PathBuf>,
@@ -107,7 +122,7 @@ pub struct AgentConfig {
     /// Cost per click in USD cents (default: `100`, must be `> 0`).
     pub cpc_cents: u64,
     /// Target delivered impressions across 30 days (`Some(1_000_000)` by default;
-    /// `None` runs natural 12,000 requests/day user-independent mode (1 slot/visitor)).
+    /// `None` runs natural weekday 12,000 / weekend 9,000 requests/day mode (1 slot/visitor)).
     pub impressions: Option<u64>,
     /// Candidate retrieval strategy used by the ad-server (default: `Retrieve-V0`).
     #[serde(default)]
@@ -130,6 +145,12 @@ pub struct AgentConfig {
     /// Click-oracle world model (`world-model-v0` or `world-model-v1`).
     #[serde(default)]
     pub world_model: WorldModel,
+    /// Fractional visit-rate drop on weekends (Saturday/Sunday) in `[0.0, 1.0)` (default: `0.25`).
+    #[serde(default = "default_weekend_visit_drop_rate")]
+    pub weekend_visit_drop_rate: f64,
+    /// Fractional CTR-mean drop on weekends (Saturday/Sunday) in `[0.0, 1.0]` (default: `0.20`).
+    #[serde(default = "default_weekend_ctr_drop_rate")]
+    pub weekend_ctr_drop_rate: f64,
     /// Number of visitor requests executed in parallel per batch before updating statistics
     /// (default: `1_000`; set to `1` for strictly sequential 1-by-1 execution).
     #[serde(default = "default_batch_size")]
@@ -157,6 +178,8 @@ impl Default for AgentConfig {
             bidding: DEFAULT_BIDDING,
             slate_size: DEFAULT_SLATE_SIZE,
             world_model: DEFAULT_WORLD_MODEL,
+            weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+            weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
             batch_size: DEFAULT_BATCH_SIZE,
             threads: None,
         }
@@ -180,6 +203,8 @@ impl AgentConfig {
             bidding: self.bidding,
             slate_size: self.slate_size,
             world_model: self.world_model,
+            weekend_visit_drop_rate: self.weekend_visit_drop_rate,
+            weekend_ctr_drop_rate: self.weekend_ctr_drop_rate,
             batch_size: self.batch_size,
             threads: self.threads,
         }
@@ -187,7 +212,7 @@ impl AgentConfig {
 }
 
 /// Configuration metadata recorded inside [`BudgetTimeSeries`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TimeSeriesConfig {
     /// Marketplace seed used for the run (`Some` on all `sim-agent` runs, `None` when
     /// reconstructed from a standalone `simulation.json` without marketplace metadata).
@@ -216,6 +241,10 @@ pub struct TimeSeriesConfig {
     pub slate_size: usize,
     #[serde(default)]
     pub world_model: WorldModel,
+    #[serde(default = "default_weekend_visit_drop_rate")]
+    pub weekend_visit_drop_rate: f64,
+    #[serde(default = "default_weekend_ctr_drop_rate")]
+    pub weekend_ctr_drop_rate: f64,
 }
 
 /// Aggregate 30-day budget and performance summary metrics.
@@ -240,6 +269,10 @@ pub struct BudgetSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DailyBudgetPoint {
     pub day: usize,
+    #[serde(default)]
+    pub weekday: Weekday,
+    #[serde(default)]
+    pub is_weekend: bool,
     pub impressions: u64,
     pub clicks: u64,
     pub daily_spend_cents: u64,
@@ -867,6 +900,8 @@ pub fn timeseries_from_owned_report(
 
         days.push(DailyBudgetPoint {
             day: day.day,
+            weekday: day.weekday,
+            is_weekend: day.is_weekend,
             impressions: day.activity.impressions,
             clicks: day.activity.clicks,
             daily_spend_cents: day.activity.spend_cents,
@@ -934,6 +969,8 @@ pub fn timeseries_from_owned_report(
             bidding: report.config.bidding,
             slate_size: report.config.slate_size,
             world_model: report.config.world_model,
+            weekend_visit_drop_rate: report.config.weekend_visit_drop_rate,
+            weekend_ctr_drop_rate: report.config.weekend_ctr_drop_rate,
         },
         strategy,
         summary,
@@ -1176,7 +1213,9 @@ mod tests {
 
         assert_eq!(ts.days.len(), DAYS);
         assert_eq!(ts.days[0].day, 1);
-        assert_eq!(ts.days[0].impressions, 33_334);
+        assert_eq!(ts.days[0].weekday, crate::Weekday::Thursday);
+        assert!(!ts.days[0].is_weekend);
+        assert_eq!(ts.days[0].impressions, 35_715);
         assert_eq!(ts.days[0].active_campaigns_end_of_day, 500);
         assert_eq!(ts.days[0].insufficient_budget, 0);
 
@@ -1231,8 +1270,8 @@ mod tests {
 
         assert_eq!(ts.config.impressions, None);
         assert_eq!(ts.days.len(), DAYS);
-        assert_eq!(ts.summary.total_impressions, 360_000);
-        assert!(ts.summary.total_clicks > 500 && ts.summary.total_clicks < 1_000);
+        assert_eq!(ts.summary.total_impressions, 336_000);
+        assert!(ts.summary.total_clicks > 400 && ts.summary.total_clicks < 1_000);
         assert_eq!(ts.summary.total_spend_cents, ts.summary.total_clicks * 100);
         assert_eq!(
             ts.summary.remaining_budget_cents + ts.summary.total_spend_cents,
@@ -1240,7 +1279,8 @@ mod tests {
         );
         assert_eq!(ts.summary.exhausted_campaigns, 0);
         for day in &ts.days {
-            assert_eq!(day.impressions, 12_000);
+            let expected = if day.is_weekend { 9_000 } else { 12_000 };
+            assert_eq!(day.impressions, expected);
         }
     }
 
@@ -1261,7 +1301,7 @@ mod tests {
         assert_eq!(ts.summary.total_clicks, 0);
         assert_eq!(ts.summary.ctr_pct, 0.0);
         assert_eq!(ts.summary.exhausted_campaigns, 500);
-        assert_eq!(ts.summary.insufficient_budget_opportunities, 360_000);
+        assert_eq!(ts.summary.insufficient_budget_opportunities, 336_000);
         for day in &ts.days {
             assert_eq!(day.active_campaigns_end_of_day, 0);
             assert_eq!(day.daily_spend_cents, 0);

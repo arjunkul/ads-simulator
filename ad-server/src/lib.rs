@@ -37,7 +37,7 @@ pub use strategy::{
     StrategyProfile, daily_budget_cents, pacing_1_unlock_second, validate_strategy,
 };
 pub use timestamp::{
-    HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL,
+    HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL, Weekday,
     sample_pst_second_of_day,
 };
 
@@ -1379,8 +1379,8 @@ mod tests {
                 }
             })
             .unwrap();
-        assert_eq!(day1.impressions, 34);
-        assert_eq!(day1.ad_requests, 34);
+        assert_eq!(day1.impressions, 36);
+        assert_eq!(day1.ad_requests, 36);
         assert_eq!(seen_req1.len(), 1);
 
         // Unaffordable budget cannot meet a target.

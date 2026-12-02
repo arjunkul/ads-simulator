@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 pub const HOURS_PER_DAY: usize = 24;
 pub const SECONDS_PER_HOUR: u32 = 3_600;
@@ -20,8 +20,92 @@ pub const TIMEZONE_LABEL: &str = "PST";
 pub const TIMESTAMP_RNG_STREAM: u64 = 5;
 
 // Simulation calendar runs across January 1–30, 2026 in fixed PST (UTC-08:00).
+// January 1, 2026 is a Thursday (day 1 = Thursday, days 3/4, 10/11, 17/18, 24/25 = Sat/Sun).
 const START_YEAR: u32 = 2026;
 const START_MONTH: u32 = 1;
+/// 0-based Monday=0 offset of Simulation Day 1 (2026-01-01 = Thursday -> 3).
+const DAY_1_WEEKDAY_OFFSET: usize = 3;
+
+/// Day of week in the world model's simulation calendar (anchored at 2026-01-01 = Thursday).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    #[default]
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+impl Weekday {
+    /// Map a 1-based simulation day (`day >= 1`) to its calendar [`Weekday`].
+    ///
+    /// Simulation Day 1 is January 1, 2026 (Thursday), so days `3, 4, 10, 11, 17, 18, 24, 25`
+    /// are weekend days (`Saturday`/`Sunday`).
+    #[inline]
+    pub const fn from_sim_day(day: usize) -> Self {
+        match (day.saturating_sub(1) + DAY_1_WEEKDAY_OFFSET) % 7 {
+            0 => Self::Monday,
+            1 => Self::Tuesday,
+            2 => Self::Wednesday,
+            3 => Self::Thursday,
+            4 => Self::Friday,
+            5 => Self::Saturday,
+            _ => Self::Sunday,
+        }
+    }
+
+    /// True for Saturday and Sunday.
+    #[inline]
+    pub const fn is_weekend(self) -> bool {
+        matches!(self, Self::Saturday | Self::Sunday)
+    }
+
+    /// True for Monday through Friday.
+    #[inline]
+    pub const fn is_weekday(self) -> bool {
+        !self.is_weekend()
+    }
+
+    /// Lowercase canonical weekday name (e.g. `"thursday"`, `"saturday"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Monday => "monday",
+            Self::Tuesday => "tuesday",
+            Self::Wednesday => "wednesday",
+            Self::Thursday => "thursday",
+            Self::Friday => "friday",
+            Self::Saturday => "saturday",
+            Self::Sunday => "sunday",
+        }
+    }
+
+    /// Three-letter abbreviated weekday label (e.g. `"Thu"`, `"Sat"`).
+    #[inline]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::Monday => "Mon",
+            Self::Tuesday => "Tue",
+            Self::Wednesday => "Wed",
+            Self::Thursday => "Thu",
+            Self::Friday => "Fri",
+            Self::Saturday => "Sat",
+            Self::Sunday => "Sun",
+        }
+    }
+}
+
+impl fmt::Display for Weekday {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 // Diurnal traffic shape: truncated split-normal peaking at 08:00 PST and
 // tapering off through the afternoon so traffic dies out around 18:00 PST.
@@ -44,6 +128,26 @@ impl PstTimestamp {
 
     pub fn date_string(day: usize) -> String {
         format!("{START_YEAR:04}-{START_MONTH:02}-{day:02}")
+    }
+
+    #[inline]
+    pub const fn weekday_for_day(day: usize) -> Weekday {
+        Weekday::from_sim_day(day)
+    }
+
+    #[inline]
+    pub const fn is_weekend_day(day: usize) -> bool {
+        Weekday::from_sim_day(day).is_weekend()
+    }
+
+    #[inline]
+    pub const fn weekday(self) -> Weekday {
+        Weekday::from_sim_day(self.day)
+    }
+
+    #[inline]
+    pub const fn is_weekend(self) -> bool {
+        self.weekday().is_weekend()
     }
 
     pub fn hour(self) -> usize {
@@ -202,9 +306,31 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     use super::{
-        HOURS_PER_DAY, MonotonicPstTimestampStream, PstTimestamp, SECONDS_PER_DAY,
+        HOURS_PER_DAY, MonotonicPstTimestampStream, PstTimestamp, SECONDS_PER_DAY, Weekday,
         sample_pst_second_of_day,
     };
+
+    #[test]
+    fn weekday_calendar_maps_jan_2026_days_and_weekends() {
+        assert_eq!(Weekday::from_sim_day(1), Weekday::Thursday);
+        assert_eq!(Weekday::from_sim_day(2), Weekday::Friday);
+        assert_eq!(Weekday::from_sim_day(3), Weekday::Saturday);
+        assert_eq!(Weekday::from_sim_day(4), Weekday::Sunday);
+        assert_eq!(Weekday::from_sim_day(5), Weekday::Monday);
+        assert_eq!(Weekday::from_sim_day(30), Weekday::Friday);
+
+        let weekend_days: Vec<usize> = (1..=30)
+            .filter(|&d| Weekday::from_sim_day(d).is_weekend())
+            .collect();
+        assert_eq!(weekend_days, vec![3, 4, 10, 11, 17, 18, 24, 25]);
+        assert_eq!(30 - weekend_days.len(), 22);
+
+        let ts = PstTimestamp::new(3, 8 * 3_600);
+        assert_eq!(ts.weekday(), Weekday::Saturday);
+        assert!(ts.is_weekend());
+        assert_eq!(ts.weekday().short_name(), "Sat");
+        assert_eq!(ts.weekday().to_string(), "saturday");
+    }
 
     #[test]
     fn pst_timestamp_formats_as_rfc3339_offset_minus_8() {
