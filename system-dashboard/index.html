@@ -179,7 +179,7 @@
       <div class="chart-header">
         <div>
           <strong>30-Day Daily Trajectory (100M Single-Slot Impressions · 4 Profiles)</strong>
-          <div style="font-size:0.8rem;color:var(--muted);">Single-slot winner selection out of 20 retrieved candidates: P3 (Score-R1 · WM-v0) saturates the 2.57% Top-20 retrieval oracle ceiling (2.4502% overall, 12.18× P1); P4 (Score-R1 · WM-v1) wins all 30/30 days at 3.1236% overall CTR (3.31% Days 16–30, $3.12M spend)</div>
+          <div style="font-size:0.8rem;color:var(--muted);">Single-slot winner selection out of 20 retrieved candidates: P3 (Score-R1 · WM-v0) wins Day 2 (2.1137%) and saturates the 2.57% Top-20 retrieval oracle ceiling (2.4502% overall, 12.18× P1); P4 (Score-R1 · tightened WM-v1) wins 29/30 days at 2.7345% overall CTR (2.91% Days 16–30, $2.73M spend)</div>
         </div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
           <div class="legend">
@@ -315,9 +315,9 @@
           gini: "0.105", top10: "13.5%", util: "8.75%", exhausted: "0 / 500", zeroClick: 0,
           impRange: "89,921 – 1,055,318 (median 184,798, σ 75,248)",
           maxUtil: "50.85% (advertiser-42-campaign-01, $5,981 / $11,762)",
-          daysWon: "0 / 30", runtime: "39m 20s",
+          daysWon: "1 / 30", runtime: "39m 20s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R3 --scoring Score-R1 --pacing pacing-1 --bidding bidding-autobid-v0 --world-model world-model-v0 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "Single-slot personalized PyTorch L2 LR (Score-R1) + R3 + 24h PST linear intraday pacing + eCPM autobidding selecting 1 winner out of 20 uniformly retrieved candidates under world-model-v0. Cold-starts at 0.2001% on Day 1, leaps to 2.1137% on Day 2, and reaches 2.5700% across Days 16–30 (peak 2.5893% on Day 24) — saturating ~100% of the Top-20 Retrieve-V0 oracle ceiling ((1 - 0.95^20) × 4% = 2.566%) while maintaining fair spend distribution (Gini 0.105).",
+          notes: "Single-slot personalized PyTorch L2 LR (Score-R1) + R3 + 24h PST linear intraday pacing + eCPM autobidding selecting 1 winner out of 20 uniformly retrieved candidates under world-model-v0. Cold-starts at 0.2001% on Day 1, leaps to 2.1137% on Day 2 (beating noisy P4 on Day 2), and reaches 2.5700% across Days 16–30 (peak 2.5893% on Day 24) — saturating ~100% of the Top-20 Retrieve-V0 oracle ceiling ((1 - 0.95^20) × 4% = 2.566%) while maintaining fair spend distribution (Gini 0.105).",
           dailyCtr: [0.2001,2.1137,2.2936,2.4186,2.4633,2.4981,2.5150,2.5311,2.5383,2.5559,2.5536,2.5588,2.5610,2.5776,2.5766,2.5711,2.5802,2.5783,2.5622,2.5689,2.5682,2.5858,2.5580,2.5893,2.5541,2.5695,2.5646,2.5647,2.5715,2.5635],
           dailySpend: [6670,70456,76454,80619,82109,83271,83832,84371,84609,85196,85119,85292,85368,85921,85888,85702,86006,85942,85406,85629,85605,86193,85268,86310,85136,85649,85485,85489,85717,85449],
           topCamps: [
@@ -335,19 +335,19 @@
           pacing: "pacing-1", pacingName: "24h PST Intraday Linear",
           bidding: "bidding-autobid-v0", biddingName: "eCPM Auto-Bid V0",
           slate: 1,
-          ctr: 3.1236, spend: "$3,123,589.00", clicks: "3,123,589", ecpm: "$31.24",
-          gini: "0.459", top10: "31.7%", util: "11.16%", exhausted: "0 / 500", zeroClick: 0,
-          impRange: "6,601 – 1,660,330 (median 137,741, σ 213,302)",
-          maxUtil: "97.15% (advertiser-09-campaign-10, $28,361 / $29,194)",
-          daysWon: "30 / 30", runtime: "38m 28s",
+          ctr: 2.7345, spend: "$2,734,529.00", clicks: "2,734,529", ecpm: "$27.35",
+          gini: "0.336", top10: "24.3%", util: "9.77%", exhausted: "0 / 500", zeroClick: 0,
+          impRange: "42,525 – 1,509,244 (median 151,902, σ 160,211)",
+          maxUtil: "96.09% (advertiser-09-campaign-10, $28,052 / $29,194)",
+          daysWon: "29 / 30", runtime: "34m 58s",
           cli: "sim-agent --retrieval Retrieve-V0 --ranker R3 --scoring Score-R1 --pacing pacing-1 --bidding bidding-autobid-v0 --world-model world-model-v1 --campaign-budget-min-cents 1000000 --campaign-budget-max-cents 10000000 --impressions 100000000",
-          notes: "Identical single-slot 5-axis serving stack as P3, differing only in world-model-v1 (hierarchical group/category/advertiser/combo logit shifts, per-impression stochastic noise, and 0.2% non-preferred background CTR). Cold-starts at 0.4355% on Day 1, leaps to 2.4352% on Day 2, and averages 3.3098% across Days 16–30 (peak 3.3417% on Day 28, winning all 30/30 days at $3.12M spend = 7.17× its own Day 1 baseline vs P3's 12.18× vs P1). Spend Gini rises to 0.459 as Score-R1 concentrates volume onto high-CTR hierarchical winners (advertiser-09-campaign-10 hits 97.15% budget utilization).",
-          dailyCtr: [0.4355,2.4352,2.9395,3.0514,3.1097,3.1019,3.1271,3.1891,3.1669,3.2096,3.2407,3.2470,3.2399,3.2870,3.2804,3.2775,3.2921,3.2869,3.3009,3.3070,3.2927,3.2916,3.3128,3.3174,3.3143,3.3270,3.3162,3.3417,3.3345,3.3340],
-          dailySpend: [14517,81174,97985,101713,103658,103398,104237,106304,105564,106988,108022,108233,107998,109565,109346,109250,109736,109564,110031,110233,109758,109719,110426,110581,110475,110901,110541,111390,111150,111132],
+          notes: "Identical single-slot 5-axis serving stack as P3, differing only in tightened world-model-v1 (reduced heteroskedasticity: shift stds 0.15/0.20/0.12/0.18, noise bounds 0.08–0.20, 0.2% non-preferred background CTR). Cold-starts at 0.3975% on Day 1, climbs to 2.0517% on Day 2 (trailing P3's 2.1137% under Day-1 noise), and averages 2.9128% across Days 16–30 (peak 2.9471% on Day 27, winning 29/30 days at $2.73M spend). Tightened heteroskedasticity cuts P4 Spend Gini from 0.459 down to 0.336 and top-10% share from 31.7% to 24.3%.",
+          dailyCtr: [0.3975,2.0517,2.5009,2.6057,2.6693,2.6944,2.7434,2.7782,2.7604,2.8202,2.8376,2.8538,2.8662,2.8737,2.8903,2.8928,2.8991,2.9191,2.8859,2.9206,2.9056,2.9044,2.9036,2.9259,2.9030,2.9076,2.9471,2.9316,2.9186,2.9275],
+          dailySpend: [13250,68390,83365,86856,88977,89815,91447,92608,92012,94008,94587,95126,95541,95791,96343,96428,96636,97304,96197,97352,96853,96812,96788,97531,96768,96921,98235,97719,97287,97582],
           topCamps: [
-            { id: "advertiser-44-campaign-02", cat: "cat-036", stat: "1,660,330 impr · 47,103 clicks (2.837%)" },
-            { id: "advertiser-05-campaign-08", cat: "cat-047", stat: "1,581,416 impr · 32,313 clicks (2.043%)" },
-            { id: "advertiser-27-campaign-08", cat: "cat-070", stat: "1,222,126 impr · 29,440 clicks (2.409%)" }
+            { id: "advertiser-09-campaign-10", cat: "cat-085", stat: "1,509,244 impr · 28,052 clicks (1.859%)" },
+            { id: "advertiser-44-campaign-02", cat: "cat-036", stat: "1,451,332 impr · 25,074 clicks (1.728%)" },
+            { id: "advertiser-27-campaign-08", cat: "cat-070", stat: "676,592 impr · 18,284 clicks (2.702%)" }
           ]
         }
       }
@@ -385,7 +385,7 @@
         <div class="card">
           <div class="kpi-label">P4 · World Model v1 CTR</div>
           <div class="kpi-value" style="color: var(--r4);">${r4.ctr.toFixed(4)}%</div>
-          <div class="kpi-sub">${r4.spend} (${r4VsR3.toFixed(2)}× vs P3 · 3.31% Days 16–30 · 30/30 won)</div>
+          <div class="kpi-sub">${r4.spend} (${r4VsR3.toFixed(2)}× vs P3 · 2.91% Days 16–30 · 29/30 won)</div>
         </div>
         <div class="card">
           <div class="kpi-label">Spend Fairness (Gini)</div>
@@ -501,12 +501,12 @@
       const w = 980, h = 250, padL = 64, padR = 20, padT = 16, padB = 30;
       const isAll = chartScope === "all";
       const minV = isAll ? 0 : (chartMetric === "ctr" ? 0.19 : 6300);
-      const maxV = isAll ? (chartMetric === "ctr" ? 3.5 : 120000) : (chartMetric === "ctr" ? 0.26 : 8700);
+      const maxV = isAll ? (chartMetric === "ctr" ? 3.2 : 105000) : (chartMetric === "ctr" ? 0.26 : 8700);
       const x = (i) => padL + (i / 29) * (w - padL - padR);
       const y = (v) => padT + (1 - (v - minV) / (maxV - minV)) * (h - padT - padB);
       const pathOf = (arr) => arr.map((v, i) => `${i === 0 ? "M" : "L"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
       const ticks = isAll
-        ? (chartMetric === "ctr" ? [0.0, 0.7, 1.4, 2.1, 2.8, 3.5] : [0, 30000, 60000, 90000, 120000])
+        ? (chartMetric === "ctr" ? [0.0, 0.8, 1.6, 2.4, 3.2] : [0, 25000, 50000, 75000, 100000])
         : (chartMetric === "ctr" ? [0.19, 0.20, 0.22, 0.24, 0.26] : [6500, 7000, 7500, 8000, 8500]);
       const fmtTick = (t) => chartMetric === "ctr" ? `${t.toFixed(2)}%` : `$${(t / 1000).toFixed(t >= 10000 || t === 0 ? 0 : 1)}k`;
 
