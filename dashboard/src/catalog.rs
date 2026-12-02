@@ -288,7 +288,7 @@ pub fn build_catalog() -> SimulatorCatalog {
                 "world-generator/src/timestamp.rs".into(),
                 "simulation/src/bin/visit_generator.rs".into(),
             ],
-            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with optional PST diurnal timestamps, executes parallel batches of 1,000 requests on a host-sized thread pool, and commits statistics per batch.".into(),
+            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with monotonic PST diurnal timestamps (Stream 5) upstream of all serving algorithms, executes parallel batches of 1,000 requests on a host-sized thread pool, and commits statistics per batch.".into(),
             parameters: vec![
                 param("user_independent_arrivals", "Preference-Independent Visit Arrivals", visit.user_independent_arrivals, "bool"),
                 param("default_days", "Simulation Horizon", visit.default_days, "days"),
@@ -296,11 +296,12 @@ pub fn build_catalog() -> SimulatorCatalog {
                 param("default_batch_size", "Parallel Batch Size", visit.default_batch_size, "requests / batch"),
                 param("default_daily_requests", "Default Daily Ad Requests", visit.default_daily_requests, "requests/day"),
                 param("rng_stream", "Visit Arrival RNG Stream", format!("ChaCha8 Stream {}", visit.rng_stream), "stream"),
+                param("timestamp_rng_stream", "Monotonic Timestamp RNG Stream", format!("ChaCha8 Stream {}", visit.timestamp_rng_stream), "stream"),
                 param("default_seed", "Default Seed", visit.default_seed, "u64"),
             ],
             features: vec![
                 feat("Preference-Independent Visit Arrivals & Single-Slot Boundary", "Samples visiting users uniformly on Stream 1, produces 1 ad slot per visitor (accepting at most a single ad per request), and sends only user_id to AdServingTarget::serve_ads(user_id)."),
-                feat("PST Diurnal Intraday Arrival Schedule", "Generates split-normal PST arrival timestamps peaking at 08:00 PST and tapering off around 18:00 PST when pacing-1 is active."),
+                feat("Monotonic PST Diurnal Intraday Arrival Schedule", "Unconditionally generates monotonically non-decreasing split-normal PST visit timestamps (Stream 5, peaking at 08:00 PST and tapering off around 18:00 PST) upstream of and independent of any downstream ad-server algorithm."),
                 feat("Dual Request & Target Quota Modes", "Supports natural visit request streams (12,000 req/day = 12k impressions/day at 1 slot/visitor) or exact 30-day impression quotas."),
                 feat("Standalone CLI Binary & Unreachable Quota Guard", "visit-generator CLI produces standalone JSON slates directly from marketplace users/categories and AdServer, and fails cleanly when budgets deplete."),
             ],

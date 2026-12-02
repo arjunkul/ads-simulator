@@ -1,10 +1,12 @@
 //! Visit generator and ad-slot arrival driver inside `world-generator`.
 //!
 //! Samples visiting users uniformly without depending on preferences (`RNG_STREAM` = 1),
-//! optionally generates PST diurnal intraday timestamps (`sample_pst_second_of_day`),
-//! issues user-ID-only ad requests against an [`AdServingTarget`] (such as `ad_server::AdServer`),
-//! evaluates visitor click responses through [`UserActivityOracle`], and reports delivered
-//! impressions and click billing back to the ad server.
+//! unconditionally attaches monotonically non-decreasing PST diurnal visit timestamps
+//! (`MonotonicPstTimestampStream` on `TIMESTAMP_RNG_STREAM` = 5) upstream of and independent of
+//! any downstream ad-server algorithm, issues user-ID-only ad requests against an
+//! [`AdServingTarget`] (such as `ad_server::AdServer`), evaluates visitor click responses through
+//! [`UserActivityOracle`], and reports delivered impressions and click billing back to the ad
+//! server.
 
 use std::io::{Error, ErrorKind};
 
@@ -14,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::marketplace::Marketplace;
 use crate::thread_pool::{BatchThreadPool, default_thread_count};
-use crate::timestamp::{SECONDS_PER_DAY, sample_pst_second_of_day};
+use crate::timestamp::{MonotonicPstTimestampStream, PstTimestamp, TIMESTAMP_RNG_STREAM};
 use crate::user_activity_oracle::{
     CLICK_RNG_STREAM, DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY,
     PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile, WorldModel,
@@ -32,7 +34,7 @@ pub const DEFAULT_BATCH_SIZE: usize = 1_000;
 /// With 1 slot per visitor, 12,000 requests/day produces 12,000 impressions/day (360,000 over 30 days).
 pub const DEFAULT_DAILY_REQUESTS: usize = 12_000;
 pub const DEFAULT_SEED: u64 = 42;
-/// ChaCha8 RNG stream for preference-independent visit arrivals and diurnal timestamps.
+/// ChaCha8 RNG stream for preference-independent visit arrivals.
 pub const RNG_STREAM: u64 = 1;
 /// ChaCha8 32-bit word stride reserved per `request_id` for parallel ad-server RNG seeking.
 const SERVE_RNG_WORDS_PER_REQUEST: u128 = 1_024;
@@ -62,6 +64,7 @@ pub struct VisitGeneratorSpec {
     pub default_world_model: WorldModel,
     pub interest_count: usize,
     pub rng_stream: u64,
+    pub timestamp_rng_stream: u64,
     pub click_rng_stream: u64,
     pub preference_rng_stream: u64,
     pub max_click_probability: f64,
@@ -83,6 +86,7 @@ pub fn visit_generator_spec() -> VisitGeneratorSpec {
         default_world_model: DEFAULT_WORLD_MODEL,
         interest_count: INTEREST_COUNT,
         rng_stream: RNG_STREAM,
+        timestamp_rng_stream: TIMESTAMP_RNG_STREAM,
         click_rng_stream: CLICK_RNG_STREAM,
         preference_rng_stream: PREFERENCE_RNG_STREAM,
         max_click_probability: MAX_CLICK_PROBABILITY,
@@ -91,7 +95,7 @@ pub fn visit_generator_spec() -> VisitGeneratorSpec {
 }
 
 /// Interface implemented by an ad server (such as `ad_server::AdServer`) so [`VisitGenerator`]
-/// can drive user-ID-only ad requests, intraday clocks, and impression/click billing without
+/// can drive user-ID-only ad requests, upstream visit clocks, and impression/click billing without
 /// creating a cyclic dependency on `ad-server`.
 pub trait AdServingTarget {
     type Ad: Clone;
@@ -99,7 +103,6 @@ pub trait AdServingTarget {
 
     fn set_day(&mut self, day: usize) -> Result<(), Error>;
     fn set_second_of_day(&mut self, second_of_day: u32) -> Result<(), Error>;
-    fn uses_pst_diurnal_timestamps(&self) -> bool;
     /// Serve up to `requested_ads` ads for `user_id` as requested by the world model's visit slot count.
     fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response;
     fn into_response_parts(response: Self::Response) -> (String, Vec<Self::Ad>);
@@ -195,10 +198,12 @@ impl Default for VisitGeneratorConfig {
 }
 
 /// A single ad impression delivered from an ad-server response slate along with the visitor's
-/// click outcome from [`UserActivityOracle`].
+/// upstream monotonic visit timestamp and click outcome from [`UserActivityOracle`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GeneratedImpression<A> {
     pub day: usize,
+    /// Upstream monotonically non-decreasing PST visit second of day in `[0, 86_400)`.
+    pub second_of_day: u32,
     pub request_id: u64,
     pub slot_position: usize,
     pub user_id: String,
@@ -206,16 +211,34 @@ pub struct GeneratedImpression<A> {
     pub clicked: bool,
 }
 
+impl<A> GeneratedImpression<A> {
+    /// Return the visit's [`PstTimestamp`].
+    #[inline]
+    pub fn timestamp(&self) -> PstTimestamp {
+        PstTimestamp::new(self.day, self.second_of_day)
+    }
+}
+
 /// Compact zero-allocation impression record emitted during batch commits in
 /// [`VisitGenerator::run_day_parallel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchImpressionEvent {
     pub day: usize,
+    /// Upstream monotonically non-decreasing PST visit second of day in `[0, 86_400)`.
+    pub second_of_day: u32,
     pub request_id: u64,
     pub slot_position: usize,
     pub user_index: usize,
     pub campaign_index: usize,
     pub clicked: bool,
+}
+
+impl BatchImpressionEvent {
+    /// Return the visit's [`PstTimestamp`].
+    #[inline]
+    pub fn timestamp(&self) -> PstTimestamp {
+        PstTimestamp::new(self.day, self.second_of_day)
+    }
 }
 
 /// Aggregate counters produced by running one day of visit generation, slot serving, and
@@ -444,10 +467,11 @@ impl VisitGenerator {
         Ok((request_id, response))
     }
 
-    /// Execute one simulated day (1-based `day`), generating user visits, querying
-    /// `ad_server.serve_ads(user_id, slots_per_visit)`, accepting at most `slots_per_visit` ads per
-    /// visitor, evaluating visitor clicks via [`UserActivityOracle`], recording outcomes back to
-    /// `ad_server.record_impression`, and notifying `on_impression` for each delivered impression.
+    /// Execute one simulated day (1-based `day`), generating user visits with upstream monotonic
+    /// PST diurnal timestamps, querying `ad_server.serve_ads(user_id, slots_per_visit)`, accepting
+    /// at most `slots_per_visit` ads per visitor, evaluating visitor clicks via
+    /// [`UserActivityOracle`], recording outcomes back to `ad_server.record_impression`, and
+    /// notifying `on_impression` for each delivered impression.
     pub fn run_day<T, F>(
         &mut self,
         day: usize,
@@ -465,13 +489,14 @@ impl VisitGenerator {
             )));
         }
         ad_server.set_day(day)?;
-        let use_pst_diurnal = ad_server.uses_pst_diurnal_timestamps();
-        if !use_pst_diurnal {
-            ad_server.set_second_of_day(0)?;
-        }
 
         let quota = self.daily_quota(day);
         let slots_per_visit = self.config.slots_per_visit;
+        let expected_visits = match quota {
+            None => self.config.daily_requests as u64,
+            Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
+        };
+        let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
         let mut stats = DayGenerationStats {
             day,
             ..DayGenerationStats::default()
@@ -482,19 +507,9 @@ impl VisitGenerator {
                 if self.user_activity_oracle.user_count() == 0 {
                     return Ok(stats);
                 }
-                let pst_seconds: Vec<u32> = if use_pst_diurnal {
-                    let mut v: Vec<u32> = (0..self.config.daily_requests)
-                        .map(|_| sample_pst_second_of_day(&mut self.rng))
-                        .collect();
-                    v.sort_unstable();
-                    v
-                } else {
-                    Vec::new()
-                };
-                for req_idx in 0..self.config.daily_requests {
-                    if let Some(&sec) = pst_seconds.get(req_idx) {
-                        ad_server.set_second_of_day(sec)?;
-                    }
+                for _ in 0..self.config.daily_requests {
+                    let second_of_day = ts_stream.next_second_of_day();
+                    ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
                         self.generate_request_indexed(ad_server)?;
                     stats.ad_requests += 1;
@@ -515,6 +530,7 @@ impl VisitGenerator {
                             ad_server.record_impression(day, T::ad_campaign_index(&ad), clicked)?;
                         let impression = GeneratedImpression {
                             day,
+                            second_of_day,
                             request_id,
                             slot_position: T::ad_slot_position(&ad),
                             user_id: resp_user_id.clone(),
@@ -530,7 +546,6 @@ impl VisitGenerator {
                         }
                     }
                 }
-                let _ = pst_seconds.len();
             }
             Some(target_for_day) => {
                 while stats.impressions < target_for_day {
@@ -540,12 +555,8 @@ impl VisitGenerator {
                             self.total_impressions_delivered
                         )));
                     }
-                    if use_pst_diurnal && target_for_day > 0 {
-                        let frac = (stats.impressions as f64) / (target_for_day as f64);
-                        let sec = ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
-                            .min(SECONDS_PER_DAY - 1);
-                        ad_server.set_second_of_day(sec)?;
-                    }
+                    let second_of_day = ts_stream.next_second_of_day();
+                    ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
                         self.generate_request_indexed(ad_server)?;
                     stats.ad_requests += 1;
@@ -570,6 +581,7 @@ impl VisitGenerator {
                             ad_server.record_impression(day, T::ad_campaign_index(&ad), clicked)?;
                         let impression = GeneratedImpression {
                             day,
+                            second_of_day,
                             request_id,
                             slot_position: T::ad_slot_position(&ad),
                             user_id: resp_user_id.clone(),
@@ -595,8 +607,12 @@ impl VisitGenerator {
     /// internal [`BatchThreadPool`] (default batch size `1_000`, thread pool sized to host
     /// `available_parallelism()`).
     ///
+    /// Upstream monotonic PST diurnal visit timestamps are always generated for every visit on
+    /// `TIMESTAMP_RNG_STREAM` (Stream 5), independent of any downstream ad-server algorithm.
+    ///
     /// Within each batch of up to `batch_size` visitor requests:
-    /// 1. Visits `(request_id, user_index, second_of_day)` are sampled sequentially on Stream 1.
+    /// 1. Visits `(request_id, user_index, second_of_day)` are generated sequentially in monotonic
+    ///    timestamp order.
     /// 2. All requests in the batch are served (read-only against the start-of-batch snapshot) and
     ///    click-evaluated in parallel across the worker thread pool using deterministic
     ///    `request_id`-indexed ChaCha8 RNG positions (thread-count-independent determinism).
@@ -622,13 +638,9 @@ impl VisitGenerator {
             )));
         }
         ad_server.set_day(day)?;
-        let use_pst_diurnal = ad_server.uses_pst_diurnal_timestamps();
-        if !use_pst_diurnal {
-            ad_server.set_second_of_day(0)?;
-        }
 
         if self.config.batch_size <= 1 {
-            return self.run_day_sequential_indexed(day, use_pst_diurnal, ad_server, on_impression);
+            return self.run_day_sequential_indexed(day, ad_server, on_impression);
         }
 
         let quota = self.daily_quota(day);
@@ -644,7 +656,6 @@ impl VisitGenerator {
             self.run_day_parallel_single_slot(
                 day,
                 quota,
-                use_pst_diurnal,
                 batch_size,
                 user_count,
                 ad_server,
@@ -655,7 +666,6 @@ impl VisitGenerator {
             self.run_day_parallel_multi_slot(
                 day,
                 quota,
-                use_pst_diurnal,
                 slots_per_visit,
                 batch_size,
                 user_count,
@@ -671,7 +681,6 @@ impl VisitGenerator {
     fn run_day_sequential_indexed<T, F>(
         &mut self,
         day: usize,
-        use_pst_diurnal: bool,
         ad_server: &mut T,
         mut on_impression: F,
     ) -> Result<DayGenerationStats, Error>
@@ -681,6 +690,11 @@ impl VisitGenerator {
     {
         let quota = self.daily_quota(day);
         let slots_per_visit = self.config.slots_per_visit;
+        let expected_visits = match quota {
+            None => self.config.daily_requests as u64,
+            Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
+        };
+        let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
         let mut stats = DayGenerationStats {
             day,
             ..DayGenerationStats::default()
@@ -691,19 +705,9 @@ impl VisitGenerator {
                 if self.user_activity_oracle.user_count() == 0 {
                     return Ok(stats);
                 }
-                let pst_seconds: Vec<u32> = if use_pst_diurnal {
-                    let mut v: Vec<u32> = (0..self.config.daily_requests)
-                        .map(|_| sample_pst_second_of_day(&mut self.rng))
-                        .collect();
-                    v.sort_unstable();
-                    v
-                } else {
-                    Vec::new()
-                };
-                for req_idx in 0..self.config.daily_requests {
-                    if let Some(&sec) = pst_seconds.get(req_idx) {
-                        ad_server.set_second_of_day(sec)?;
-                    }
+                for _ in 0..self.config.daily_requests {
+                    let second_of_day = ts_stream.next_second_of_day();
+                    ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
                         self.generate_request_indexed(ad_server)?;
                     stats.ad_requests += 1;
@@ -725,6 +729,7 @@ impl VisitGenerator {
                         let cost = ad_server.record_impression(day, campaign_index, clicked)?;
                         on_impression(&BatchImpressionEvent {
                             day,
+                            second_of_day,
                             request_id,
                             slot_position,
                             user_index,
@@ -748,12 +753,8 @@ impl VisitGenerator {
                             self.total_impressions_delivered
                         )));
                     }
-                    if use_pst_diurnal && target_for_day > 0 {
-                        let frac = (stats.impressions as f64) / (target_for_day as f64);
-                        let sec = ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
-                            .min(SECONDS_PER_DAY - 1);
-                        ad_server.set_second_of_day(sec)?;
-                    }
+                    let second_of_day = ts_stream.next_second_of_day();
+                    ad_server.set_second_of_day(second_of_day)?;
                     let (request_id, user_index, response) =
                         self.generate_request_indexed(ad_server)?;
                     stats.ad_requests += 1;
@@ -779,6 +780,7 @@ impl VisitGenerator {
                         let cost = ad_server.record_impression(day, campaign_index, clicked)?;
                         on_impression(&BatchImpressionEvent {
                             day,
+                            second_of_day,
                             request_id,
                             slot_position,
                             user_index,
@@ -804,7 +806,6 @@ impl VisitGenerator {
         &mut self,
         day: usize,
         quota: Option<u64>,
-        use_pst_diurnal: bool,
         batch_size: usize,
         user_count: usize,
         ad_server: &mut T,
@@ -817,6 +818,11 @@ impl VisitGenerator {
     {
         let serve_rng_base = ad_server.serving_rng_base();
         let click_rng_base = self.user_activity_oracle.click_rng_base();
+        let expected_visits = match quota {
+            None => self.config.daily_requests as u64,
+            Some(target_for_day) => target_for_day,
+        };
+        let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
 
         match quota {
             None => {
@@ -824,26 +830,16 @@ impl VisitGenerator {
                     return Ok(());
                 }
                 let total_requests = self.config.daily_requests;
-                let pst_seconds: Vec<u32> = if use_pst_diurnal {
-                    let mut v: Vec<u32> = (0..total_requests)
-                        .map(|_| sample_pst_second_of_day(&mut self.rng))
-                        .collect();
-                    v.sort_unstable();
-                    v
-                } else {
-                    Vec::new()
-                };
-
                 let mut req_offset = 0usize;
                 while req_offset < total_requests {
                     let batch_len = (total_requests - req_offset).min(batch_size);
                     self.batch_single_buf.clear();
                     self.batch_single_buf.reserve(batch_len);
-                    for i in 0..batch_len {
+                    for _ in 0..batch_len {
                         let user_index = self.rng.random_range(0..user_count);
                         let request_id = self.next_request_id;
                         self.next_request_id += 1;
-                        let second_of_day = pst_seconds.get(req_offset + i).copied().unwrap_or(0);
+                        let second_of_day = ts_stream.next_second_of_day();
                         self.batch_single_buf.push(BatchSingleSlot {
                             request_id,
                             user_index,
@@ -912,6 +908,7 @@ impl VisitGenerator {
                                     ad_server.record_impression(day, campaign_index, clicked)?;
                                 on_impression(&BatchImpressionEvent {
                                     day,
+                                    second_of_day: item.second_of_day,
                                     request_id: item.request_id,
                                     slot_position: 1,
                                     user_index: item.user_index,
@@ -941,22 +938,14 @@ impl VisitGenerator {
                     }
                     let remaining = (target_for_day - stats.impressions) as usize;
                     let batch_len = remaining.min(batch_size);
-                    let base_impressions = stats.impressions;
 
                     self.batch_single_buf.clear();
                     self.batch_single_buf.reserve(batch_len);
-                    for i in 0..batch_len {
+                    for _ in 0..batch_len {
                         let user_index = self.rng.random_range(0..user_count);
                         let request_id = self.next_request_id;
                         self.next_request_id += 1;
-                        let second_of_day = if use_pst_diurnal && target_for_day > 0 {
-                            let frac = ((base_impressions + i as u64) as f64)
-                                / (target_for_day as f64);
-                            ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
-                                .min(SECONDS_PER_DAY - 1)
-                        } else {
-                            0
-                        };
+                        let second_of_day = ts_stream.next_second_of_day();
                         self.batch_single_buf.push(BatchSingleSlot {
                             request_id,
                             user_index,
@@ -1022,6 +1011,7 @@ impl VisitGenerator {
                                 ad_server.record_impression(day, campaign_index, clicked)?;
                             on_impression(&BatchImpressionEvent {
                                 day,
+                                second_of_day: item.second_of_day,
                                 request_id: item.request_id,
                                 slot_position: 1,
                                 user_index: item.user_index,
@@ -1056,7 +1046,6 @@ impl VisitGenerator {
         &mut self,
         day: usize,
         quota: Option<u64>,
-        use_pst_diurnal: bool,
         slots_per_visit: usize,
         batch_size: usize,
         user_count: usize,
@@ -1070,6 +1059,11 @@ impl VisitGenerator {
     {
         let serve_rng_base = ad_server.serving_rng_base();
         let click_rng_base = self.user_activity_oracle.click_rng_base();
+        let expected_visits = match quota {
+            None => self.config.daily_requests as u64,
+            Some(target_for_day) => target_for_day.div_ceil(slots_per_visit as u64),
+        };
+        let mut ts_stream = MonotonicPstTimestampStream::new(day, expected_visits, self.config.seed);
         let mut batch_buf: Vec<BatchMultiSlot> = Vec::with_capacity(batch_size);
 
         match quota {
@@ -1078,25 +1072,15 @@ impl VisitGenerator {
                     return Ok(());
                 }
                 let total_requests = self.config.daily_requests;
-                let pst_seconds: Vec<u32> = if use_pst_diurnal {
-                    let mut v: Vec<u32> = (0..total_requests)
-                        .map(|_| sample_pst_second_of_day(&mut self.rng))
-                        .collect();
-                    v.sort_unstable();
-                    v
-                } else {
-                    Vec::new()
-                };
-
                 let mut req_offset = 0usize;
                 while req_offset < total_requests {
                     let batch_len = (total_requests - req_offset).min(batch_size);
                     batch_buf.clear();
-                    for i in 0..batch_len {
+                    for _ in 0..batch_len {
                         let user_index = self.rng.random_range(0..user_count);
                         let request_id = self.next_request_id;
                         self.next_request_id += 1;
-                        let second_of_day = pst_seconds.get(req_offset + i).copied().unwrap_or(0);
+                        let second_of_day = ts_stream.next_second_of_day();
                         batch_buf.push(BatchMultiSlot {
                             request_id,
                             user_index,
@@ -1167,6 +1151,7 @@ impl VisitGenerator {
                                 ad_server.record_impression(day, campaign_index, clicked)?;
                             on_impression(&BatchImpressionEvent {
                                 day,
+                                second_of_day: item.second_of_day,
                                 request_id: item.request_id,
                                 slot_position,
                                 user_index: item.user_index,
@@ -1195,22 +1180,13 @@ impl VisitGenerator {
                     }
                     let remaining = (target_for_day - stats.impressions) as usize;
                     let batch_len = remaining.div_ceil(slots_per_visit).min(batch_size);
-                    let base_impressions = stats.impressions;
 
                     batch_buf.clear();
-                    for i in 0..batch_len {
+                    for _ in 0..batch_len {
                         let user_index = self.rng.random_range(0..user_count);
                         let request_id = self.next_request_id;
                         self.next_request_id += 1;
-                        let second_of_day = if use_pst_diurnal && target_for_day > 0 {
-                            let est = (base_impressions + (i * slots_per_visit) as u64)
-                                .min(target_for_day);
-                            let frac = (est as f64) / (target_for_day as f64);
-                            ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
-                                .min(SECONDS_PER_DAY - 1)
-                        } else {
-                            0
-                        };
+                        let second_of_day = ts_stream.next_second_of_day();
                         batch_buf.push(BatchMultiSlot {
                             request_id,
                             user_index,
@@ -1282,6 +1258,7 @@ impl VisitGenerator {
                                 ad_server.record_impression(day, campaign_index, clicked)?;
                             on_impression(&BatchImpressionEvent {
                                 day,
+                                second_of_day: item.second_of_day,
                                 request_id: item.request_id,
                                 slot_position,
                                 user_index: item.user_index,
@@ -1322,6 +1299,7 @@ mod tests {
     use std::io::Error;
 
     use crate::marketplace::generate_marketplace;
+    use crate::timestamp::{SECONDS_PER_DAY, TIMESTAMP_RNG_STREAM};
     use crate::user_activity_oracle::{
         CLICK_RNG_STREAM, DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY,
         PREFERENCE_RNG_STREAM, WorldModel,
@@ -1344,6 +1322,7 @@ mod tests {
         cpc_cents: u64,
         empty: bool,
         last_requested_ads: Option<usize>,
+        seen_seconds_of_day: Vec<u32>,
     }
 
     impl MockAdServer {
@@ -1353,6 +1332,7 @@ mod tests {
                 cpc_cents,
                 empty,
                 last_requested_ads: None,
+                seen_seconds_of_day: Vec::new(),
             }
         }
     }
@@ -1365,12 +1345,9 @@ mod tests {
             Ok(())
         }
 
-        fn set_second_of_day(&mut self, _second_of_day: u32) -> Result<(), Error> {
+        fn set_second_of_day(&mut self, second_of_day: u32) -> Result<(), Error> {
+            self.seen_seconds_of_day.push(second_of_day);
             Ok(())
-        }
-
-        fn uses_pst_diurnal_timestamps(&self) -> bool {
-            false
         }
 
         fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response {
@@ -1438,12 +1415,20 @@ mod tests {
         .unwrap();
         assert_eq!(generator.slots_per_visit(), DEFAULT_SLOTS_PER_VISIT);
 
+        let mut prev_second = 0u32;
         let day1 = generator
             .run_day(1, &mut ad_server, |imp| {
                 assert_eq!(imp.slot_position, 1);
+                assert!(imp.second_of_day >= prev_second);
+                assert!(imp.second_of_day < SECONDS_PER_DAY);
+                assert_eq!(imp.timestamp().second_of_day, imp.second_of_day);
+                prev_second = imp.second_of_day;
             })
             .unwrap();
         assert_eq!(ad_server.last_requested_ads, Some(DEFAULT_SLOTS_PER_VISIT));
+        assert_eq!(ad_server.seen_seconds_of_day.len(), DEFAULT_DAILY_REQUESTS);
+        assert!(ad_server.seen_seconds_of_day.windows(2).all(|w| w[0] <= w[1]));
+        assert!(prev_second > 12 * 3_600);
         assert_eq!(day1.day, 1);
         assert_eq!(day1.ad_requests, DEFAULT_DAILY_REQUESTS as u64);
         assert_eq!(day1.impressions, 12_000);
@@ -1476,12 +1461,19 @@ mod tests {
         )
         .unwrap();
 
+        let mut prev_second = 0u32;
         let day1 = generator
             .run_day(1, &mut ad_server, |imp| {
                 assert_eq!(imp.slot_position, 1);
+                assert!(imp.second_of_day >= prev_second);
+                assert!(imp.second_of_day < SECONDS_PER_DAY);
+                prev_second = imp.second_of_day;
             })
             .unwrap();
         assert_eq!(ad_server.last_requested_ads, Some(DEFAULT_SLOTS_PER_VISIT));
+        assert_eq!(ad_server.seen_seconds_of_day.len(), 34);
+        assert!(ad_server.seen_seconds_of_day.windows(2).all(|w| w[0] <= w[1]));
+        assert!(prev_second > 10 * 3_600);
         assert_eq!(day1.impressions, 34);
         assert_eq!(day1.ad_requests, 34);
 
@@ -1502,6 +1494,39 @@ mod tests {
         .unwrap();
         let err = gen2.run_day(1, &mut empty_server, |_| {}).unwrap_err();
         assert!(err.to_string().contains("cannot be reached on day 1"));
+    }
+
+    #[test]
+    fn visit_timestamps_are_monotonic_and_independent_of_downstream_ad_server() {
+        let mp = generate_marketplace(42);
+        let cfg = VisitGeneratorConfig {
+            seed: 99,
+            preference_seed: Some(42),
+            daily_requests: 500,
+            world_model: WorldModel::V1,
+            ..VisitGeneratorConfig::default()
+        };
+
+        // Two completely different downstream ad servers (one empty, one serving ads with
+        // different CPC) must receive the exact same upstream monotonic visit timestamps.
+        let mut active_server = MockAdServer::new(1, 250, false);
+        let mut empty_server = MockAdServer::new(1, 0, true);
+        let mut gen_a = VisitGenerator::from_marketplace(&mp, cfg).unwrap();
+        let mut gen_b = VisitGenerator::from_marketplace(&mp, cfg).unwrap();
+
+        let mut emitted_ts = Vec::with_capacity(500);
+        gen_a
+            .run_day(1, &mut active_server, |imp| {
+                emitted_ts.push(imp.second_of_day);
+            })
+            .unwrap();
+        gen_b.run_day(1, &mut empty_server, |_| {}).unwrap();
+
+        assert_eq!(active_server.seen_seconds_of_day.len(), 500);
+        assert_eq!(active_server.seen_seconds_of_day, empty_server.seen_seconds_of_day);
+        assert_eq!(active_server.seen_seconds_of_day, emitted_ts);
+        assert!(emitted_ts.windows(2).all(|w| w[0] <= w[1]));
+        assert!(emitted_ts.last().copied().unwrap() > emitted_ts.first().copied().unwrap());
     }
 
     #[test]
@@ -1536,6 +1561,7 @@ mod tests {
         assert!(spec.user_independent_arrivals);
         assert_eq!(spec.interest_count, INTEREST_COUNT);
         assert_eq!(spec.rng_stream, RNG_STREAM);
+        assert_eq!(spec.timestamp_rng_stream, TIMESTAMP_RNG_STREAM);
         assert_eq!(spec.click_rng_stream, CLICK_RNG_STREAM);
         assert_eq!(spec.preference_rng_stream, PREFERENCE_RNG_STREAM);
         assert_eq!(spec.max_click_probability, MAX_CLICK_PROBABILITY);

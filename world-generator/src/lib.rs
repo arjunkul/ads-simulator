@@ -3,7 +3,8 @@
 //! Encapsulates all synthetic world generation and shopper behavior modeling:
 //! - [`marketplace`]: deterministic 10x10 product taxonomy, advertisers, catalogs, organic items,
 //!   shoppers, and organic browsing events.
-//! - [`timestamp`]: PST diurnal traffic timestamp distribution (`sample_pst_second_of_day`).
+//! - [`timestamp`]: monotonic upstream PST diurnal visit timestamps (`MonotonicPstTimestampStream`,
+//!   `sample_pst_second_of_day`).
 //! - [`visit_generator`]: preference-independent shopper visit arrivals (`VisitGenerator`) driving
 //!   ad-server slot requests (`AdServingTarget`).
 //! - [`user_activity_oracle`]: visitor preferred categories (`UserPreferenceProfile`,
@@ -24,8 +25,8 @@ pub use marketplace::{
 };
 pub use thread_pool::{BatchThreadPool, default_thread_count};
 pub use timestamp::{
-    HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL,
-    sample_pst_second_of_day,
+    HOURS_PER_DAY, MonotonicPstTimestampStream, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR,
+    TIMESTAMP_RNG_STREAM, TIMEZONE_LABEL, pst_second_from_quantile, sample_pst_second_of_day,
 };
 pub use user_activity_oracle::{
     CLICK_RNG_STREAM, ComboNoiseProfile, DEFAULT_WORLD_MODEL, INTEREST_COUNT,

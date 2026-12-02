@@ -814,10 +814,6 @@ impl AdServingTarget for AdServer {
         AdServer::set_second_of_day(self, second_of_day)
     }
 
-    fn uses_pst_diurnal_timestamps(&self) -> bool {
-        self.pacing() == PacingStrategy::Pacing1
-    }
-
     fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response {
         AdServer::serve_ads_with_slots(self, user_id, requested_ads)
     }
@@ -1504,6 +1500,102 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn visit_generator_timestamps_are_monotonic_and_algorithm_independent() {
+        let mp = generate_marketplace(42);
+        let gen_cfg = VisitGeneratorConfig {
+            seed: 42,
+            preference_seed: Some(42),
+            daily_requests: 600,
+            batch_size: 200,
+            threads: Some(2),
+            ..VisitGeneratorConfig::default()
+        };
+
+        let mut p0_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R1,
+                pacing: crate::PacingStrategy::P0,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut p1_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R2,
+                scoring: crate::ScoringStrategy::S1,
+                pacing: crate::PacingStrategy::Pacing1,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut par_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R1,
+                pacing: crate::PacingStrategy::P0,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut gen_p0 = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+        let mut gen_p1 = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+        let mut gen_par = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+
+        let mut p0_ts = Vec::with_capacity(600);
+        gen_p0
+            .run_day(1, &mut p0_server, |imp| p0_ts.push(imp.second_of_day))
+            .unwrap();
+
+        let mut p1_ts = Vec::with_capacity(600);
+        gen_p1
+            .run_day(1, &mut p1_server, |imp| p1_ts.push(imp.second_of_day))
+            .unwrap();
+
+        let mut par_ts = Vec::with_capacity(600);
+        gen_par
+            .run_day_parallel(1, &mut par_server, |ev| {
+                par_ts.push(ev.second_of_day);
+            })
+            .unwrap();
+
+        assert_eq!(p0_ts.len(), 600);
+        assert!(p0_ts.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(p0_ts, par_ts);
+        // Under Pacing1 early-morning visits before campaigns unlock may serve 0 ads,
+        // so emitted impression timestamps form a monotonic subsequence of the exact same
+        // upstream visit timestamp stream, and every impression timestamp matches the
+        // corresponding visit's timestamp.
+        assert!(p1_ts.windows(2).all(|w| w[0] <= w[1]));
+        assert!(!p1_ts.is_empty());
+        let mut idx = 0usize;
+        for &ts in &p1_ts {
+            while idx < p0_ts.len() && p0_ts[idx] != ts {
+                idx += 1;
+            }
+            assert!(
+                idx < p0_ts.len(),
+                "Pacing1 timestamp {ts} was not found in upstream P0 timestamp stream"
+            );
+            idx += 1;
         }
     }
 }

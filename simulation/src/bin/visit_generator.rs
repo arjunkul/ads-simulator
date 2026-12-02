@@ -16,8 +16,8 @@ use clap::Parser;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 use world_generator::{
-    DEFAULT_SEED as DEFAULT_MARKETPLACE_SEED, Marketplace, VisitGenerator, VisitGeneratorConfig,
-    generate_marketplace,
+    DEFAULT_SEED as DEFAULT_MARKETPLACE_SEED, Marketplace, MonotonicPstTimestampStream,
+    PstTimestamp, VisitGenerator, VisitGeneratorConfig, generate_marketplace,
 };
 
 #[derive(Debug, Parser)]
@@ -90,6 +90,8 @@ struct Args {
 #[derive(Serialize)]
 struct RequestRecord {
     request_id: u64,
+    second_of_day: u32,
+    timestamp: PstTimestamp,
     #[serde(flatten)]
     response: AdResponse,
 }
@@ -173,14 +175,19 @@ fn run(args: Args) -> Result<PathBuf, Box<dyn Error>> {
         },
     )?;
 
+    let mut ts_stream = MonotonicPstTimestampStream::new(1, args.requests as u64, args.seed);
     let mut slates = Vec::with_capacity(args.requests);
     let mut total_impressions = 0usize;
     for _ in 0..args.requests {
+        let timestamp = ts_stream.next_timestamp();
+        ad_server.set_second_of_day(timestamp.second_of_day)?;
         let (request_id, response) = generator.generate_request(&mut ad_server)?;
         debug_assert!(response.ads.len() <= generator.slots_per_visit());
         total_impressions += response.ads.len();
         slates.push(RequestRecord {
             request_id,
+            second_of_day: timestamp.second_of_day,
+            timestamp,
             response,
         });
     }

@@ -1,7 +1,7 @@
 //! 30-day CPC simulation orchestrator.
 //!
-//! Orchestrates [`world_generator::VisitGenerator`] (user visit arrivals with optional PST diurnal
-//! timestamps for `pacing-1`, ad slot generation, and [`world_generator::UserActivityOracle`]),
+//! Orchestrates [`world_generator::VisitGenerator`] (user visit arrivals with monotonic PST
+//! diurnal timestamps, ad slot generation, and [`world_generator::UserActivityOracle`]),
 //! [`ad_server::AdServer`] (explicit 5-axis `Retrieval × Pacing × Bidding × Scoring × Ranking`
 //! strategy pipeline, including `Retrieve-V0`, `Pacing-1`, `bidding-autobid-v0`, and daily
 //! `Score-R1` PyTorch LR / `Score-XGB` XGBoost GBDT training via `ads-ml`), and balanced Schema v1

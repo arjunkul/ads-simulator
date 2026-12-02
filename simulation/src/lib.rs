@@ -27,11 +27,12 @@ pub use simulation::{
 pub use world_generator::{
     BatchImpressionEvent, BatchThreadPool, CLICK_RNG_STREAM, ComboNoiseProfile,
     DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT, DayGenerationStats, GeneratedImpression,
-    INTEREST_COUNT, PREFERENCE_RNG_STREAM, ParallelAdServingTarget, UserActivityOracle,
-    UserActivityOracleSpec, UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR, VISIT_DEFAULT_SEED,
-    VisitGenerator, VisitGeneratorConfig, VisitGeneratorSpec, WORLD_MODEL_RNG_STREAM, WorldModel,
-    WorldModelInfo, WorldModelV1Params, default_thread_count, generate_user_preferences,
-    score_preference, user_activity_oracle_spec, visit_generator_spec,
+    INTEREST_COUNT, MonotonicPstTimestampStream, PREFERENCE_RNG_STREAM, ParallelAdServingTarget,
+    TIMESTAMP_RNG_STREAM, UserActivityOracle, UserActivityOracleSpec, UserPreferenceProfile,
+    V1_NON_PREFERRED_BASE_CTR, VISIT_DEFAULT_SEED, VisitGenerator, VisitGeneratorConfig,
+    VisitGeneratorSpec, WORLD_MODEL_RNG_STREAM, WorldModel, WorldModelInfo, WorldModelV1Params,
+    default_thread_count, generate_user_preferences, pst_second_from_quantile, score_preference,
+    user_activity_oracle_spec, visit_generator_spec,
 };
 
 #[cfg(test)]
