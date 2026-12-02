@@ -6,10 +6,11 @@ use std::{
 };
 
 use ads_marketplace_simulation::{
-    BiddingStrategy, Config, DEFAULT_BIDDING, DEFAULT_CPC_CENTS, DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS,
-    DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL,
-    DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL, PacingStrategy, RankerStrategy, Report,
-    RetrievalStrategy, ScoringStrategy, WorldModel, run_with_log_dir,
+    BiddingStrategy, Config, DEFAULT_BATCH_SIZE, DEFAULT_BIDDING, DEFAULT_CPC_CENTS,
+    DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING,
+    DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL,
+    PacingStrategy, RankerStrategy, Report, RetrievalStrategy, ScoringStrategy, WorldModel,
+    run_with_log_dir,
 };
 use clap::Parser;
 use tempfile::NamedTempFile;
@@ -61,6 +62,12 @@ struct Args {
     /// Click-oracle world model (`world-model-v0`/`v0` or `world-model-v1`/`v1`).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
+    /// Number of visitor requests executed in parallel per batch before updating statistics (default 1000; 1 = sequential).
+    #[arg(long, default_value_t = DEFAULT_BATCH_SIZE)]
+    batch_size: usize,
+    /// Optional worker thread pool size (omit to use host's maximum useful parallelism).
+    #[arg(long)]
+    threads: Option<usize>,
     /// Optional directory where daily `ads-ml` JSONL impression-click logs & models are written.
     #[arg(long)]
     impression_log_dir: Option<PathBuf>,
@@ -91,6 +98,8 @@ fn run_with_args(args: Args) -> Result<(), Box<dyn Error>> {
             bidding: args.bidding,
             slate_size: args.slate_size,
             world_model: args.world_model,
+            batch_size: args.batch_size,
+            threads: args.threads,
         },
         args.impression_log_dir.as_deref(),
     )?;

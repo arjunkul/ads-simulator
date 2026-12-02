@@ -18,15 +18,15 @@ use rand::seq::IndexedRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use world_generator::{AdServingTarget, Item, Marketplace};
+use world_generator::{AdServingTarget, Item, Marketplace, ParallelAdServingTarget};
 
 pub use bidding::{
     AuctionWinner, Bid, BiddingStrategy, DEFAULT_BIDDING, compute_bid, run_first_price_auction,
 };
 pub use ranker::{
     AdsRanker, R1_SLATE_SIZE, R1RandomBudgetedRanker, R2_EPSILON, R2_SLATE_SIZE,
-    R2_UCB_EXPLORATION_C, R2OnlineCtrRanker, R3_SLATE_SIZE, R3GreedyTopKRanker, RankerStrategy,
-    ServingContext,
+    R2_UCB_EXPLORATION_C, R2OnlineCtrRanker, R3_SLATE_SIZE, R3GreedyTopKRanker, RankerScratch,
+    RankerStrategy, ServingContext,
 };
 pub use retrieval::{
     ActiveBudgetRetriever, CampaignRetriever, DEFAULT_RETRIEVAL, RETRIEVE_V0_MAX_CANDIDATES,
@@ -325,6 +325,15 @@ pub struct AdResponse {
     pub ads: Vec<ServedAd>,
 }
 
+/// Worker-local reusable scratch buffers for zero-allocation parallel batch ad serving.
+#[derive(Clone, Debug, Default)]
+pub struct ServingScratch {
+    pub retrieved: Vec<usize>,
+    pub paced: Vec<usize>,
+    pub ranker: RankerScratch,
+    pub selected: Vec<usize>,
+}
+
 /// Stateful ad-server owning campaign budgets, an O(1) [`CampaignRetriever`] index (`Retrieve-V0`),
 /// optional `ads-ml` [`PreparedScorer`] (`Score-R1`, `Score-XGB`), and explicit 5-axis serving
 /// strategies (`Retrieval × Pacing × Bidding × Scoring × Ranking`).
@@ -332,6 +341,7 @@ pub struct AdServer {
     config: AdServerConfig,
     campaigns: Vec<CampaignState>,
     retriever: Box<dyn CampaignRetriever>,
+    user_ids: Vec<String>,
     user_index_lookup: HashMap<String, usize>,
     ml_scorer: Option<PreparedScorer>,
     paced_indices: Vec<usize>,
@@ -456,11 +466,11 @@ impl AdServer {
 
         let initial_budgets: Vec<u64> = campaigns.iter().map(|c| c.budget_cents).collect();
         let retriever = build_retriever(config.retrieval, &initial_budgets, config.cpc_cents);
-        let user_index_lookup: HashMap<String, usize> = marketplace
-            .users
+        let user_ids: Vec<String> = marketplace.users.iter().map(|u| u.id.clone()).collect();
+        let user_index_lookup: HashMap<String, usize> = user_ids
             .iter()
             .enumerate()
-            .map(|(idx, u)| (u.id.clone(), idx))
+            .map(|(idx, id)| (id.clone(), idx))
             .collect();
         let paced_indices = Vec::with_capacity(campaigns.len());
 
@@ -468,6 +478,7 @@ impl AdServer {
             config,
             campaigns,
             retriever,
+            user_ids,
             user_index_lookup,
             ml_scorer: None,
             paced_indices,
@@ -838,6 +849,134 @@ impl AdServingTarget for AdServer {
         clicked: bool,
     ) -> Result<Option<u64>, Error> {
         AdServer::record_impression(self, day, campaign_index, clicked)
+    }
+}
+
+impl ParallelAdServingTarget for AdServer {
+    type Scratch = ServingScratch;
+
+    #[inline]
+    fn serving_rng_base(&self) -> ChaCha8Rng {
+        ChaCha8Rng::seed_from_u64(self.config.seed)
+    }
+
+    #[inline]
+    fn serve_batch_item_readonly(
+        &self,
+        user_index: usize,
+        user_id: &str,
+        second_of_day: u32,
+        requested_ads: usize,
+        rng: &mut ChaCha8Rng,
+        scratch: &mut Self::Scratch,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        if requested_ads == 0 {
+            return;
+        }
+
+        let resolved_user_index = if self.user_ids.get(user_index).map(String::as_str)
+            == Some(user_id)
+        {
+            Some(user_index)
+        } else {
+            self.user_index_lookup.get(user_id).copied()
+        };
+
+        let req = RetrievalRequest {
+            day: self.current_day,
+            user_id,
+            user_index: resolved_user_index.unwrap_or(0),
+            organic_category_id: "",
+            organic_category_index: 0,
+        };
+
+        self.retriever
+            .retrieve_readonly(&req, rng, &mut scratch.retrieved);
+        if scratch.retrieved.is_empty() {
+            return;
+        }
+
+        let pacing = self.config.pacing;
+        let candidates: &[usize] = if pacing == PacingStrategy::P0 {
+            &scratch.retrieved
+        } else {
+            pacing.filter_eligible(
+                self.current_day,
+                DAYS,
+                second_of_day,
+                self.config.cpc_cents,
+                &scratch.retrieved,
+                &self.campaigns,
+                rng,
+                &mut scratch.paced,
+            );
+            if scratch.paced.is_empty() {
+                return;
+            }
+            &scratch.paced
+        };
+
+        let ctx = ServingContext {
+            user_index: resolved_user_index,
+            ml_scorer: self.ml_scorer.as_ref(),
+            bidding: self.config.bidding,
+            requested_ads: Some(requested_ads),
+        };
+
+        self.ranker.select_campaigns_into(
+            user_id,
+            candidates,
+            &self.campaigns,
+            &ctx,
+            rng,
+            &mut scratch.ranker,
+            &mut scratch.selected,
+        );
+
+        let cpc = self.config.cpc_cents;
+        if requested_ads == 1 {
+            for &campaign_index in &scratch.selected {
+                if let Some(campaign) = self.campaigns.get(campaign_index)
+                    && campaign.has_budget(cpc)
+                {
+                    out.push(campaign_index);
+                    return;
+                }
+            }
+            return;
+        }
+
+        for &campaign_index in &scratch.selected {
+            if out.len() >= requested_ads {
+                break;
+            }
+            let Some(campaign) = self.campaigns.get(campaign_index) else {
+                continue;
+            };
+            if !campaign.has_budget(cpc) || out.contains(&campaign_index) {
+                continue;
+            }
+            out.push(campaign_index);
+        }
+    }
+
+    #[inline]
+    fn campaign_has_budget(&self, campaign_index: usize) -> bool {
+        self.campaigns
+            .get(campaign_index)
+            .is_some_and(|c| c.has_budget(self.config.cpc_cents))
+    }
+
+    #[inline]
+    fn campaign_category_id(&self, campaign_index: usize) -> &str {
+        self.campaigns[campaign_index].category_id.as_str()
+    }
+
+    #[inline]
+    fn campaign_advertiser_id(&self, campaign_index: usize) -> &str {
+        self.campaigns[campaign_index].advertiser_id.as_str()
     }
 }
 

@@ -181,6 +181,14 @@ impl FromStr for RankerStrategy {
     }
 }
 
+/// Reusable per-worker scratch buffers for zero-allocation parallel batch ranking.
+#[derive(Clone, Debug, Default)]
+pub struct RankerScratch {
+    pub cold_start: Vec<usize>,
+    pub observed: Vec<usize>,
+    pub scored: Vec<(usize, f64, u64)>,
+}
+
 /// Pluggable ranking/selection strategy invoked by [`crate::AdServer::serve_ads`].
 ///
 /// Implementations receive the requesting `user_id`, the list of currently eligible (retrieved &
@@ -213,6 +221,29 @@ pub trait AdsRanker: Send + Sync {
     ) -> Vec<usize> {
         self.select_campaigns(user_id, eligible_indices, campaigns, rng)
     }
+
+    /// Zero-allocation variant writing selected campaign indices into `out` using worker-local
+    /// `scratch` buffers (used by parallel batch serving workers).
+    #[allow(clippy::too_many_arguments)]
+    fn select_campaigns_into(
+        &self,
+        user_id: &str,
+        eligible_indices: &[usize],
+        campaigns: &[CampaignState],
+        ctx: &ServingContext<'_>,
+        rng: &mut ChaCha8Rng,
+        _scratch: &mut RankerScratch,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        out.extend(self.select_campaigns_with_context(
+            user_id,
+            eligible_indices,
+            campaigns,
+            ctx,
+            rng,
+        ));
+    }
 }
 
 /// Strategy R1: selects up to `slate_size` (default 1) distinct campaigns uniformly at random
@@ -233,16 +264,33 @@ impl R1RandomBudgetedRanker {
         eligible_indices: &[usize],
         rng: &mut ChaCha8Rng,
     ) -> Vec<usize> {
+        let mut out = Vec::with_capacity(limit.min(eligible_indices.len()));
+        Self::select_random_into(limit, eligible_indices, rng, &mut out);
+        out
+    }
+
+    #[inline]
+    fn select_random_into(
+        limit: usize,
+        eligible_indices: &[usize],
+        rng: &mut ChaCha8Rng,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
         let count = limit.min(eligible_indices.len());
         if count == 0 {
-            return Vec::new();
+            return;
+        }
+        if count == 1 {
+            let pos = rng.random_range(0..eligible_indices.len());
+            out.push(eligible_indices[pos]);
+            return;
         }
         let mut positions = index::sample(rng, eligible_indices.len(), count).into_vec();
         positions.shuffle(rng);
-        positions
-            .into_iter()
-            .map(|pos| eligible_indices[pos])
-            .collect()
+        for pos in positions {
+            out.push(eligible_indices[pos]);
+        }
     }
 }
 
@@ -281,6 +329,21 @@ impl AdsRanker for R1RandomBudgetedRanker {
     ) -> Vec<usize> {
         let target = ctx.requested_ads.unwrap_or(self.slate_size);
         Self::select_random(target, eligible_indices, rng)
+    }
+
+    #[inline]
+    fn select_campaigns_into(
+        &self,
+        _user_id: &str,
+        eligible_indices: &[usize],
+        _campaigns: &[CampaignState],
+        ctx: &ServingContext<'_>,
+        rng: &mut ChaCha8Rng,
+        _scratch: &mut RankerScratch,
+        out: &mut Vec<usize>,
+    ) {
+        let target = ctx.requested_ads.unwrap_or(self.slate_size);
+        Self::select_random_into(target, eligible_indices, rng, out);
     }
 }
 
@@ -491,6 +554,177 @@ fn select_scored_slate(
     selected
 }
 
+#[allow(clippy::too_many_arguments)]
+fn select_scored_slate_into(
+    slate_size: usize,
+    epsilon: f64,
+    exploration_c: f64,
+    scoring: ScoringStrategy,
+    cpc_cents: u64,
+    eligible_indices: &[usize],
+    campaigns: &[CampaignState],
+    ctx: Option<&ServingContext<'_>>,
+    rng: &mut ChaCha8Rng,
+    scratch: &mut RankerScratch,
+    selected: &mut Vec<usize>,
+) {
+    selected.clear();
+    let target = slate_size.min(eligible_indices.len());
+    if target == 0 {
+        return;
+    }
+
+    let bidding = ctx.map(|c| c.bidding).unwrap_or(BiddingStrategy::Basebid);
+    scratch.cold_start.clear();
+    scratch.observed.clear();
+
+    let total_impressions = if scoring.is_ml_model() {
+        scratch.observed.extend_from_slice(eligible_indices);
+        1u64
+    } else {
+        let mut total_impressions = 0u64;
+        for &idx in eligible_indices {
+            let imp = campaigns
+                .get(idx)
+                .map(|c| c.totals.impressions)
+                .unwrap_or(0);
+            total_impressions = total_impressions.saturating_add(imp);
+            if imp == 0 {
+                scratch.cold_start.push(idx);
+            } else {
+                scratch.observed.push(idx);
+            }
+        }
+
+        // 1. Cold-start pass: uniformly explore unvisited funded campaigns first.
+        if !scratch.cold_start.is_empty() {
+            let take_cold = target.min(scratch.cold_start.len());
+            if take_cold == 1 {
+                let pos = rng.random_range(0..scratch.cold_start.len());
+                selected.push(scratch.cold_start[pos]);
+                return;
+            }
+            let mut positions = index::sample(rng, scratch.cold_start.len(), take_cold).into_vec();
+            positions.shuffle(rng);
+            for pos in positions {
+                selected.push(scratch.cold_start[pos]);
+            }
+        }
+
+        total_impressions
+    };
+
+    let remaining_slots = target.saturating_sub(selected.len());
+    if remaining_slots == 0 || scratch.observed.is_empty() {
+        return;
+    }
+
+    // Fast path for single-slot requests (remaining_slots == 1): O(k) linear scan, zero sort!
+    if remaining_slots == 1 {
+        let explore = epsilon > 0.0 && rng.random_bool(epsilon.clamp(0.0, 1.0));
+        if explore {
+            let pos = rng.random_range(0..scratch.observed.len());
+            selected.push(scratch.observed[pos]);
+            return;
+        }
+        let ln_t = (total_impressions.max(1) as f64).ln().max(0.0);
+        let ml_pair = ctx.and_then(|c| c.ml_scorer.zip(c.user_index));
+        let mut best: Option<(usize, f64, u64)> = None;
+        for &idx in &scratch.observed {
+            let raw_score = if scoring.is_ml_model() {
+                match ml_pair {
+                    Some((scorer, user_idx)) => scorer.score_ctr(user_idx, 0, idx),
+                    None => 1.0,
+                }
+            } else {
+                scoring.score_observed(&campaigns[idx], ln_t, cpc_cents, exploration_c)
+            };
+            let rank_score = match bidding {
+                BiddingStrategy::Basebid => raw_score,
+                BiddingStrategy::AutobidV0 => {
+                    compute_bid(BiddingStrategy::AutobidV0, cpc_cents, raw_score, 1.0)
+                        .final_bid_cents
+                }
+            };
+            let tie_breaker: u64 = rng.random();
+            let is_better = match best {
+                None => true,
+                Some((b_idx, b_score, b_tie)) => match rank_score.total_cmp(&b_score) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => match tie_breaker.cmp(&b_tie) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => idx < b_idx,
+                    },
+                },
+            };
+            if is_better {
+                best = Some((idx, rank_score, tie_breaker));
+            }
+        }
+        if let Some((idx, _, _)) = best {
+            selected.push(idx);
+        }
+        return;
+    }
+
+    // General multi-slot path (reuses scratch.scored with zero allocation).
+    let ln_t = (total_impressions.max(1) as f64).ln().max(0.0);
+    let ml_pair = ctx.and_then(|c| c.ml_scorer.zip(c.user_index));
+    scratch.scored.clear();
+    for &idx in &scratch.observed {
+        let raw_score = if scoring.is_ml_model() {
+            match ml_pair {
+                Some((scorer, user_idx)) => scorer.score_ctr(user_idx, 0, idx),
+                None => 1.0,
+            }
+        } else {
+            scoring.score_observed(&campaigns[idx], ln_t, cpc_cents, exploration_c)
+        };
+        let rank_score = match bidding {
+            BiddingStrategy::Basebid => raw_score,
+            BiddingStrategy::AutobidV0 => {
+                compute_bid(BiddingStrategy::AutobidV0, cpc_cents, raw_score, 1.0).final_bid_cents
+            }
+        };
+        let tie_breaker: u64 = rng.random();
+        scratch.scored.push((idx, rank_score, tie_breaker));
+    }
+
+    let mut explore_slots = 0usize;
+    if epsilon > 0.0 {
+        let clamped_eps = epsilon.clamp(0.0, 1.0);
+        for _ in 0..remaining_slots {
+            if rng.random_bool(clamped_eps) {
+                explore_slots += 1;
+            }
+        }
+    }
+    let exploit_slots = remaining_slots - explore_slots;
+
+    scratch.scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let exploit_take = exploit_slots.min(scratch.scored.len());
+    for entry in scratch.scored.iter().take(exploit_take) {
+        selected.push(entry.0);
+    }
+
+    let pool = &scratch.scored[exploit_take..];
+    let explore_take = explore_slots.min(pool.len());
+    if explore_take > 0 {
+        let mut positions = index::sample(rng, pool.len(), explore_take).into_vec();
+        positions.shuffle(rng);
+        for pos in positions {
+            selected.push(pool[pos].0);
+        }
+    }
+}
+
 impl AdsRanker for R2OnlineCtrRanker {
     fn strategy(&self) -> RankerStrategy {
         RankerStrategy::R2
@@ -540,6 +774,33 @@ impl AdsRanker for R2OnlineCtrRanker {
             Some(ctx),
             rng,
         )
+    }
+
+    #[inline]
+    fn select_campaigns_into(
+        &self,
+        _user_id: &str,
+        eligible_indices: &[usize],
+        campaigns: &[CampaignState],
+        ctx: &ServingContext<'_>,
+        rng: &mut ChaCha8Rng,
+        scratch: &mut RankerScratch,
+        out: &mut Vec<usize>,
+    ) {
+        let target_ads = ctx.requested_ads.unwrap_or(self.slate_size);
+        select_scored_slate_into(
+            target_ads,
+            self.epsilon,
+            self.exploration_c,
+            self.scoring,
+            self.cpc_cents,
+            eligible_indices,
+            campaigns,
+            Some(ctx),
+            rng,
+            scratch,
+            out,
+        );
     }
 }
 
@@ -592,6 +853,33 @@ impl AdsRanker for R3GreedyTopKRanker {
             Some(ctx),
             rng,
         )
+    }
+
+    #[inline]
+    fn select_campaigns_into(
+        &self,
+        _user_id: &str,
+        eligible_indices: &[usize],
+        campaigns: &[CampaignState],
+        ctx: &ServingContext<'_>,
+        rng: &mut ChaCha8Rng,
+        scratch: &mut RankerScratch,
+        out: &mut Vec<usize>,
+    ) {
+        let target_ads = ctx.requested_ads.unwrap_or(self.slate_size);
+        select_scored_slate_into(
+            target_ads,
+            0.0,
+            self.exploration_c,
+            self.scoring,
+            self.cpc_cents,
+            eligible_indices,
+            campaigns,
+            Some(ctx),
+            rng,
+            scratch,
+            out,
+        );
     }
 }
 

@@ -86,6 +86,14 @@ struct Args {
     /// Click-oracle world model (world-model-v0/v0 or world-model-v1/v1).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
+
+    /// Number of visitor requests executed in parallel per batch before updating statistics (default 1000; 1 = sequential).
+    #[arg(long, default_value_t = sim_agent::DEFAULT_BATCH_SIZE)]
+    batch_size: usize,
+
+    /// Optional worker thread pool size (omit to use host's maximum useful parallelism).
+    #[arg(long)]
+    threads: Option<usize>,
 }
 
 impl Args {
@@ -121,6 +129,8 @@ impl Args {
             bidding: self.bidding,
             slate_size: self.slate_size,
             world_model: self.world_model,
+            batch_size: self.batch_size,
+            threads: self.threads,
         }
     }
 }

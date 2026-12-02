@@ -13,6 +13,7 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::marketplace::Marketplace;
+use crate::thread_pool::{BatchThreadPool, default_thread_count};
 use crate::timestamp::{SECONDS_PER_DAY, sample_pst_second_of_day};
 use crate::user_activity_oracle::{
     CLICK_RNG_STREAM, DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY,
@@ -24,15 +25,26 @@ pub const DEFAULT_DAYS: usize = 30;
 /// Default number of ad slots produced per visitor arrival.
 /// For now each visitor only has 1 ad slot, so the world only accepts a single ad per request.
 pub const DEFAULT_SLOTS_PER_VISIT: usize = 1;
+/// Default number of visitor requests processed in parallel per batch before updating campaign
+/// budgets, pacing ledgers, and impression/click statistics.
+pub const DEFAULT_BATCH_SIZE: usize = 1_000;
 /// Default number of ad-server requests issued per day when no impression target is specified.
 /// With 1 slot per visitor, 12,000 requests/day produces 12,000 impressions/day (360,000 over 30 days).
 pub const DEFAULT_DAILY_REQUESTS: usize = 12_000;
 pub const DEFAULT_SEED: u64 = 42;
 /// ChaCha8 RNG stream for preference-independent visit arrivals and diurnal timestamps.
 pub const RNG_STREAM: u64 = 1;
+/// ChaCha8 32-bit word stride reserved per `request_id` for parallel ad-server RNG seeking.
+const SERVE_RNG_WORDS_PER_REQUEST: u128 = 1_024;
+/// ChaCha8 32-bit word stride reserved per `request_id` for parallel click-oracle RNG seeking.
+const CLICK_RNG_WORDS_PER_REQUEST: u128 = 64;
 
 const fn default_slots_per_visit() -> usize {
     DEFAULT_SLOTS_PER_VISIT
+}
+
+const fn default_batch_size() -> usize {
+    DEFAULT_BATCH_SIZE
 }
 
 /// Compiled specification of the `visit_generator` module inside `world-generator`.
@@ -44,6 +56,7 @@ pub struct VisitGeneratorSpec {
     pub version: String,
     pub default_days: usize,
     pub default_slots_per_visit: usize,
+    pub default_batch_size: usize,
     pub default_daily_requests: usize,
     pub default_seed: u64,
     pub default_world_model: WorldModel,
@@ -64,6 +77,7 @@ pub fn visit_generator_spec() -> VisitGeneratorSpec {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         default_days: DEFAULT_DAYS,
         default_slots_per_visit: DEFAULT_SLOTS_PER_VISIT,
+        default_batch_size: DEFAULT_BATCH_SIZE,
         default_daily_requests: DEFAULT_DAILY_REQUESTS,
         default_seed: DEFAULT_SEED,
         default_world_model: DEFAULT_WORLD_MODEL,
@@ -101,6 +115,41 @@ pub trait AdServingTarget {
     ) -> Result<Option<u64>, Error>;
 }
 
+/// Read-only thread-safe extension of [`AdServingTarget`] enabling parallel batch serving
+/// across a [`BatchThreadPool`] with batch-level statistics and budget updates.
+pub trait ParallelAdServingTarget: AdServingTarget + Sync {
+    /// Per-worker reusable scratch buffers (allocated once per worker per batch).
+    type Scratch: Default;
+
+    /// Base seeded ChaCha8 RNG for ad serving (workers seek per-`request_id` word positions).
+    fn serving_rng_base(&self) -> ChaCha8Rng;
+
+    /// Serve up to `requested_ads` campaign indices read-only against the current start-of-batch
+    /// snapshot for `(user_index, user_id, second_of_day)`, writing selected campaign indices
+    /// into `out` (`out.len() <= requested_ads`).
+    #[allow(clippy::too_many_arguments)]
+    fn serve_batch_item_readonly(
+        &self,
+        user_index: usize,
+        user_id: &str,
+        second_of_day: u32,
+        requested_ads: usize,
+        rng: &mut ChaCha8Rng,
+        scratch: &mut Self::Scratch,
+        out: &mut Vec<usize>,
+    );
+
+    /// True if `campaign_index` currently has remaining budget >= CPC (checked at batch commit
+    /// time to guarantee zero overspend when multiple clicks hit the same campaign within a batch).
+    fn campaign_has_budget(&self, campaign_index: usize) -> bool;
+
+    /// Borrow the category ID of `campaign_index` without allocation.
+    fn campaign_category_id(&self, campaign_index: usize) -> &str;
+
+    /// Borrow the advertiser ID of `campaign_index` without allocation.
+    fn campaign_advertiser_id(&self, campaign_index: usize) -> &str;
+}
+
 /// Configuration for [`VisitGenerator`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VisitGeneratorConfig {
@@ -113,6 +162,14 @@ pub struct VisitGeneratorConfig {
     /// at most a single ad per visit even if an ad server returns a larger slate).
     #[serde(default = "default_slots_per_visit")]
     pub slots_per_visit: usize,
+    /// Number of visitor requests executed in parallel per batch before updating statistics
+    /// (defaults to `1_000`; set to `1` for strictly sequential 1-by-1 execution).
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    /// Optional worker thread pool size (`None` uses the host's maximum useful parallelism via
+    /// `std::thread::available_parallelism()`).
+    #[serde(default)]
+    pub threads: Option<usize>,
     pub daily_requests: usize,
     pub target_impressions: Option<u64>,
     pub max_click_probability: f64,
@@ -127,6 +184,8 @@ impl Default for VisitGeneratorConfig {
             preference_seed: None,
             days: DEFAULT_DAYS,
             slots_per_visit: DEFAULT_SLOTS_PER_VISIT,
+            batch_size: DEFAULT_BATCH_SIZE,
+            threads: None,
             daily_requests: DEFAULT_DAILY_REQUESTS,
             target_impressions: None,
             max_click_probability: MAX_CLICK_PROBABILITY,
@@ -147,6 +206,18 @@ pub struct GeneratedImpression<A> {
     pub clicked: bool,
 }
 
+/// Compact zero-allocation impression record emitted during batch commits in
+/// [`VisitGenerator::run_day_parallel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchImpressionEvent {
+    pub day: usize,
+    pub request_id: u64,
+    pub slot_position: usize,
+    pub user_index: usize,
+    pub campaign_index: usize,
+    pub clicked: bool,
+}
+
 /// Aggregate counters produced by running one day of visit generation, slot serving, and
 /// user activity click evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +231,24 @@ pub struct DayGenerationStats {
     pub spend_cents: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct BatchSingleSlot {
+    request_id: u64,
+    user_index: usize,
+    second_of_day: u32,
+    /// `Some((campaign_index, clicked))` when a single ad was served, `None` if unserved.
+    served: Option<(usize, bool)>,
+}
+
+#[derive(Clone, Default)]
+struct BatchMultiSlot {
+    request_id: u64,
+    user_index: usize,
+    second_of_day: u32,
+    /// `(slot_position, campaign_index, clicked)` entries for `slots_per_visit > 1`.
+    served: Vec<(usize, usize, bool)>,
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidInput, message.into())
 }
@@ -170,6 +259,8 @@ pub struct VisitGenerator {
     user_activity_oracle: UserActivityOracle,
     config: VisitGeneratorConfig,
     rng: ChaCha8Rng,
+    thread_pool: BatchThreadPool,
+    batch_single_buf: Vec<BatchSingleSlot>,
     next_request_id: u64,
     total_impressions_delivered: u64,
 }
@@ -187,6 +278,12 @@ impl VisitGenerator {
         if config.slots_per_visit == 0 {
             return Err(invalid("slots_per_visit must be positive"));
         }
+        if config.batch_size == 0 {
+            return Err(invalid("batch_size must be positive"));
+        }
+        if let Some(0) = config.threads {
+            return Err(invalid("threads must be positive"));
+        }
         let pref_seed = config.preference_seed.unwrap_or(config.seed);
         let user_activity_oracle = UserActivityOracle::from_marketplace(
             marketplace,
@@ -197,11 +294,14 @@ impl VisitGenerator {
         )?;
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
         rng.set_stream(RNG_STREAM);
+        let num_threads = config.threads.unwrap_or_else(default_thread_count);
 
         Ok(Self {
             user_activity_oracle,
             config,
             rng,
+            thread_pool: BatchThreadPool::new(num_threads),
+            batch_single_buf: Vec::new(),
             next_request_id: 1,
             total_impressions_delivered: 0,
         })
@@ -246,6 +346,12 @@ impl VisitGenerator {
         if config.slots_per_visit == 0 {
             return Err(invalid("slots_per_visit must be positive"));
         }
+        if config.batch_size == 0 {
+            return Err(invalid("batch_size must be positive"));
+        }
+        if let Some(0) = config.threads {
+            return Err(invalid("threads must be positive"));
+        }
         let user_activity_oracle = UserActivityOracle::with_world_model(
             profiles,
             config.seed,
@@ -256,11 +362,14 @@ impl VisitGenerator {
 
         let mut rng = ChaCha8Rng::seed_from_u64(config.seed);
         rng.set_stream(RNG_STREAM);
+        let num_threads = config.threads.unwrap_or_else(default_thread_count);
 
         Ok(Self {
             user_activity_oracle,
             config,
             rng,
+            thread_pool: BatchThreadPool::new(num_threads),
+            batch_single_buf: Vec::new(),
             next_request_id: 1,
             total_impressions_delivered: 0,
         })
@@ -269,6 +378,16 @@ impl VisitGenerator {
     /// Number of ad slots produced per visitor arrival (and maximum ads accepted per request).
     pub fn slots_per_visit(&self) -> usize {
         self.config.slots_per_visit
+    }
+
+    /// Configured batch size used for parallel batch execution and statistics updates.
+    pub fn batch_size(&self) -> usize {
+        self.config.batch_size
+    }
+
+    /// Active worker thread pool size (including the calling thread).
+    pub fn thread_count(&self) -> usize {
+        self.thread_pool.num_threads()
     }
 
     /// Active [`WorldModel`] used by the internal [`UserActivityOracle`].
@@ -472,6 +591,726 @@ impl VisitGenerator {
         Ok(stats)
     }
 
+    /// Execute one simulated day (1-based `day`) using batched parallel execution across the
+    /// internal [`BatchThreadPool`] (default batch size `1_000`, thread pool sized to host
+    /// `available_parallelism()`).
+    ///
+    /// Within each batch of up to `batch_size` visitor requests:
+    /// 1. Visits `(request_id, user_index, second_of_day)` are sampled sequentially on Stream 1.
+    /// 2. All requests in the batch are served (read-only against the start-of-batch snapshot) and
+    ///    click-evaluated in parallel across the worker thread pool using deterministic
+    ///    `request_id`-indexed ChaCha8 RNG positions (thread-count-independent determinism).
+    /// 3. Delivered impressions, clicks, spend, and budget retirements are committed sequentially
+    ///    at the end of the batch in exact `request_id` order, guarding against mid-batch budget
+    ///    depletion so ledgers stay strictly balanced.
+    ///
+    /// When `batch_size <= 1`, executes strictly 1-by-1 sequentially.
+    pub fn run_day_parallel<T, F>(
+        &mut self,
+        day: usize,
+        ad_server: &mut T,
+        mut on_impression: F,
+    ) -> Result<DayGenerationStats, Error>
+    where
+        T: ParallelAdServingTarget,
+        F: FnMut(&BatchImpressionEvent),
+    {
+        if day == 0 || day > self.config.days {
+            return Err(invalid(format!(
+                "day {day} out of range 1..={}",
+                self.config.days
+            )));
+        }
+        ad_server.set_day(day)?;
+        let use_pst_diurnal = ad_server.uses_pst_diurnal_timestamps();
+        if !use_pst_diurnal {
+            ad_server.set_second_of_day(0)?;
+        }
+
+        if self.config.batch_size <= 1 {
+            return self.run_day_sequential_indexed(day, use_pst_diurnal, ad_server, on_impression);
+        }
+
+        let quota = self.daily_quota(day);
+        let slots_per_visit = self.config.slots_per_visit;
+        let batch_size = self.config.batch_size;
+        let user_count = self.user_activity_oracle.user_count();
+        let mut stats = DayGenerationStats {
+            day,
+            ..DayGenerationStats::default()
+        };
+
+        if slots_per_visit == 1 {
+            self.run_day_parallel_single_slot(
+                day,
+                quota,
+                use_pst_diurnal,
+                batch_size,
+                user_count,
+                ad_server,
+                &mut stats,
+                &mut on_impression,
+            )?;
+        } else {
+            self.run_day_parallel_multi_slot(
+                day,
+                quota,
+                use_pst_diurnal,
+                slots_per_visit,
+                batch_size,
+                user_count,
+                ad_server,
+                &mut stats,
+                &mut on_impression,
+            )?;
+        }
+
+        Ok(stats)
+    }
+
+    fn run_day_sequential_indexed<T, F>(
+        &mut self,
+        day: usize,
+        use_pst_diurnal: bool,
+        ad_server: &mut T,
+        mut on_impression: F,
+    ) -> Result<DayGenerationStats, Error>
+    where
+        T: ParallelAdServingTarget,
+        F: FnMut(&BatchImpressionEvent),
+    {
+        let quota = self.daily_quota(day);
+        let slots_per_visit = self.config.slots_per_visit;
+        let mut stats = DayGenerationStats {
+            day,
+            ..DayGenerationStats::default()
+        };
+
+        match quota {
+            None => {
+                if self.user_activity_oracle.user_count() == 0 {
+                    return Ok(stats);
+                }
+                let pst_seconds: Vec<u32> = if use_pst_diurnal {
+                    let mut v: Vec<u32> = (0..self.config.daily_requests)
+                        .map(|_| sample_pst_second_of_day(&mut self.rng))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                } else {
+                    Vec::new()
+                };
+                for req_idx in 0..self.config.daily_requests {
+                    if let Some(&sec) = pst_seconds.get(req_idx) {
+                        ad_server.set_second_of_day(sec)?;
+                    }
+                    let (request_id, user_index, response) =
+                        self.generate_request_indexed(ad_server)?;
+                    stats.ad_requests += 1;
+                    let (_resp_user_id, ads) = T::into_response_parts(response);
+                    if ads.is_empty() {
+                        stats.opportunities += 1;
+                        stats.insufficient_budget += 1;
+                        continue;
+                    }
+                    for ad in ads.into_iter().take(slots_per_visit) {
+                        stats.opportunities += 1;
+                        let campaign_index = T::ad_campaign_index(&ad);
+                        let slot_position = T::ad_slot_position(&ad);
+                        let clicked = self.user_activity_oracle.evaluate_click_for_index(
+                            user_index,
+                            T::ad_category_id(&ad),
+                            T::ad_advertiser_id(&ad),
+                        );
+                        let cost = ad_server.record_impression(day, campaign_index, clicked)?;
+                        on_impression(&BatchImpressionEvent {
+                            day,
+                            request_id,
+                            slot_position,
+                            user_index,
+                            campaign_index,
+                            clicked,
+                        });
+                        stats.impressions += 1;
+                        self.total_impressions_delivered += 1;
+                        if let Some(cost) = cost {
+                            stats.clicks += 1;
+                            stats.spend_cents += cost;
+                        }
+                    }
+                }
+            }
+            Some(target_for_day) => {
+                while stats.impressions < target_for_day {
+                    if self.user_activity_oracle.user_count() == 0 {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no users available ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                    if use_pst_diurnal && target_for_day > 0 {
+                        let frac = (stats.impressions as f64) / (target_for_day as f64);
+                        let sec = ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
+                            .min(SECONDS_PER_DAY - 1);
+                        ad_server.set_second_of_day(sec)?;
+                    }
+                    let (request_id, user_index, response) =
+                        self.generate_request_indexed(ad_server)?;
+                    stats.ad_requests += 1;
+                    let (_resp_user_id, ads) = T::into_response_parts(response);
+                    if ads.is_empty() {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no campaigns that can afford the CPC ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                    for ad in ads.into_iter().take(slots_per_visit) {
+                        if stats.impressions >= target_for_day {
+                            break;
+                        }
+                        stats.opportunities += 1;
+                        let campaign_index = T::ad_campaign_index(&ad);
+                        let slot_position = T::ad_slot_position(&ad);
+                        let clicked = self.user_activity_oracle.evaluate_click_for_index(
+                            user_index,
+                            T::ad_category_id(&ad),
+                            T::ad_advertiser_id(&ad),
+                        );
+                        let cost = ad_server.record_impression(day, campaign_index, clicked)?;
+                        on_impression(&BatchImpressionEvent {
+                            day,
+                            request_id,
+                            slot_position,
+                            user_index,
+                            campaign_index,
+                            clicked,
+                        });
+                        stats.impressions += 1;
+                        self.total_impressions_delivered += 1;
+                        if let Some(cost) = cost {
+                            stats.clicks += 1;
+                            stats.spend_cents += cost;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_day_parallel_single_slot<T, F>(
+        &mut self,
+        day: usize,
+        quota: Option<u64>,
+        use_pst_diurnal: bool,
+        batch_size: usize,
+        user_count: usize,
+        ad_server: &mut T,
+        stats: &mut DayGenerationStats,
+        on_impression: &mut F,
+    ) -> Result<(), Error>
+    where
+        T: ParallelAdServingTarget,
+        F: FnMut(&BatchImpressionEvent),
+    {
+        let serve_rng_base = ad_server.serving_rng_base();
+        let click_rng_base = self.user_activity_oracle.click_rng_base();
+
+        match quota {
+            None => {
+                if user_count == 0 {
+                    return Ok(());
+                }
+                let total_requests = self.config.daily_requests;
+                let pst_seconds: Vec<u32> = if use_pst_diurnal {
+                    let mut v: Vec<u32> = (0..total_requests)
+                        .map(|_| sample_pst_second_of_day(&mut self.rng))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                } else {
+                    Vec::new()
+                };
+
+                let mut req_offset = 0usize;
+                while req_offset < total_requests {
+                    let batch_len = (total_requests - req_offset).min(batch_size);
+                    self.batch_single_buf.clear();
+                    self.batch_single_buf.reserve(batch_len);
+                    for i in 0..batch_len {
+                        let user_index = self.rng.random_range(0..user_count);
+                        let request_id = self.next_request_id;
+                        self.next_request_id += 1;
+                        let second_of_day = pst_seconds.get(req_offset + i).copied().unwrap_or(0);
+                        self.batch_single_buf.push(BatchSingleSlot {
+                            request_id,
+                            user_index,
+                            second_of_day,
+                            served: None,
+                        });
+                    }
+
+                    // Parallel serving & click evaluation over the batch of up to 1,000 visits.
+                    {
+                        let oracle = &self.user_activity_oracle;
+                        let server_ref: &T = ad_server;
+                        self.thread_pool
+                            .execute_chunks(&mut self.batch_single_buf, |_offset, chunk| {
+                                let mut scratch = T::Scratch::default();
+                                let mut selected = Vec::with_capacity(1);
+                                let mut serve_rng = serve_rng_base.clone();
+                                let mut click_rng = click_rng_base.clone();
+
+                                for item in chunk.iter_mut() {
+                                    serve_rng.set_word_pos(
+                                        u128::from(item.request_id) * SERVE_RNG_WORDS_PER_REQUEST,
+                                    );
+                                    selected.clear();
+                                    let user_id = oracle.user_id(item.user_index);
+                                    server_ref.serve_batch_item_readonly(
+                                        item.user_index,
+                                        user_id,
+                                        item.second_of_day,
+                                        1,
+                                        &mut serve_rng,
+                                        &mut scratch,
+                                        &mut selected,
+                                    );
+                                    if let Some(&campaign_index) = selected.first() {
+                                        let clicked = oracle.evaluate_click_at_word_pos(
+                                            item.user_index,
+                                            server_ref.campaign_category_id(campaign_index),
+                                            server_ref.campaign_advertiser_id(campaign_index),
+                                            u128::from(item.request_id)
+                                                * CLICK_RNG_WORDS_PER_REQUEST,
+                                            &mut click_rng,
+                                        );
+                                        item.served = Some((campaign_index, clicked));
+                                    } else {
+                                        item.served = None;
+                                    }
+                                }
+                            });
+                    }
+
+                    // Sequential batch statistics & budget commit in deterministic request order.
+                    for item in &self.batch_single_buf {
+                        stats.ad_requests += 1;
+                        stats.opportunities += 1;
+                        match item.served {
+                            None => {
+                                stats.insufficient_budget += 1;
+                            }
+                            Some((campaign_index, clicked)) => {
+                                if !ad_server.campaign_has_budget(campaign_index) {
+                                    stats.insufficient_budget += 1;
+                                    continue;
+                                }
+                                let cost =
+                                    ad_server.record_impression(day, campaign_index, clicked)?;
+                                on_impression(&BatchImpressionEvent {
+                                    day,
+                                    request_id: item.request_id,
+                                    slot_position: 1,
+                                    user_index: item.user_index,
+                                    campaign_index,
+                                    clicked,
+                                });
+                                stats.impressions += 1;
+                                self.total_impressions_delivered += 1;
+                                if let Some(cost) = cost {
+                                    stats.clicks += 1;
+                                    stats.spend_cents += cost;
+                                }
+                            }
+                        }
+                    }
+
+                    req_offset += batch_len;
+                }
+            }
+            Some(target_for_day) => {
+                while stats.impressions < target_for_day {
+                    if user_count == 0 {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no users available ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                    let remaining = (target_for_day - stats.impressions) as usize;
+                    let batch_len = remaining.min(batch_size);
+                    let base_impressions = stats.impressions;
+
+                    self.batch_single_buf.clear();
+                    self.batch_single_buf.reserve(batch_len);
+                    for i in 0..batch_len {
+                        let user_index = self.rng.random_range(0..user_count);
+                        let request_id = self.next_request_id;
+                        self.next_request_id += 1;
+                        let second_of_day = if use_pst_diurnal && target_for_day > 0 {
+                            let frac = ((base_impressions + i as u64) as f64)
+                                / (target_for_day as f64);
+                            ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
+                                .min(SECONDS_PER_DAY - 1)
+                        } else {
+                            0
+                        };
+                        self.batch_single_buf.push(BatchSingleSlot {
+                            request_id,
+                            user_index,
+                            second_of_day,
+                            served: None,
+                        });
+                    }
+
+                    {
+                        let oracle = &self.user_activity_oracle;
+                        let server_ref: &T = ad_server;
+                        self.thread_pool
+                            .execute_chunks(&mut self.batch_single_buf, |_offset, chunk| {
+                                let mut scratch = T::Scratch::default();
+                                let mut selected = Vec::with_capacity(1);
+                                let mut serve_rng = serve_rng_base.clone();
+                                let mut click_rng = click_rng_base.clone();
+
+                                for item in chunk.iter_mut() {
+                                    serve_rng.set_word_pos(
+                                        u128::from(item.request_id) * SERVE_RNG_WORDS_PER_REQUEST,
+                                    );
+                                    selected.clear();
+                                    let user_id = oracle.user_id(item.user_index);
+                                    server_ref.serve_batch_item_readonly(
+                                        item.user_index,
+                                        user_id,
+                                        item.second_of_day,
+                                        1,
+                                        &mut serve_rng,
+                                        &mut scratch,
+                                        &mut selected,
+                                    );
+                                    if let Some(&campaign_index) = selected.first() {
+                                        let clicked = oracle.evaluate_click_at_word_pos(
+                                            item.user_index,
+                                            server_ref.campaign_category_id(campaign_index),
+                                            server_ref.campaign_advertiser_id(campaign_index),
+                                            u128::from(item.request_id)
+                                                * CLICK_RNG_WORDS_PER_REQUEST,
+                                            &mut click_rng,
+                                        );
+                                        item.served = Some((campaign_index, clicked));
+                                    } else {
+                                        item.served = None;
+                                    }
+                                }
+                            });
+                    }
+
+                    let mut batch_delivered = 0u64;
+                    for item in &self.batch_single_buf {
+                        if stats.impressions >= target_for_day {
+                            break;
+                        }
+                        stats.ad_requests += 1;
+                        if let Some((campaign_index, clicked)) = item.served {
+                            if !ad_server.campaign_has_budget(campaign_index) {
+                                continue;
+                            }
+                            stats.opportunities += 1;
+                            let cost =
+                                ad_server.record_impression(day, campaign_index, clicked)?;
+                            on_impression(&BatchImpressionEvent {
+                                day,
+                                request_id: item.request_id,
+                                slot_position: 1,
+                                user_index: item.user_index,
+                                campaign_index,
+                                clicked,
+                            });
+                            stats.impressions += 1;
+                            self.total_impressions_delivered += 1;
+                            batch_delivered += 1;
+                            if let Some(cost) = cost {
+                                stats.clicks += 1;
+                                stats.spend_cents += cost;
+                            }
+                        }
+                    }
+
+                    if batch_delivered == 0 {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no campaigns that can afford the CPC ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_day_parallel_multi_slot<T, F>(
+        &mut self,
+        day: usize,
+        quota: Option<u64>,
+        use_pst_diurnal: bool,
+        slots_per_visit: usize,
+        batch_size: usize,
+        user_count: usize,
+        ad_server: &mut T,
+        stats: &mut DayGenerationStats,
+        on_impression: &mut F,
+    ) -> Result<(), Error>
+    where
+        T: ParallelAdServingTarget,
+        F: FnMut(&BatchImpressionEvent),
+    {
+        let serve_rng_base = ad_server.serving_rng_base();
+        let click_rng_base = self.user_activity_oracle.click_rng_base();
+        let mut batch_buf: Vec<BatchMultiSlot> = Vec::with_capacity(batch_size);
+
+        match quota {
+            None => {
+                if user_count == 0 {
+                    return Ok(());
+                }
+                let total_requests = self.config.daily_requests;
+                let pst_seconds: Vec<u32> = if use_pst_diurnal {
+                    let mut v: Vec<u32> = (0..total_requests)
+                        .map(|_| sample_pst_second_of_day(&mut self.rng))
+                        .collect();
+                    v.sort_unstable();
+                    v
+                } else {
+                    Vec::new()
+                };
+
+                let mut req_offset = 0usize;
+                while req_offset < total_requests {
+                    let batch_len = (total_requests - req_offset).min(batch_size);
+                    batch_buf.clear();
+                    for i in 0..batch_len {
+                        let user_index = self.rng.random_range(0..user_count);
+                        let request_id = self.next_request_id;
+                        self.next_request_id += 1;
+                        let second_of_day = pst_seconds.get(req_offset + i).copied().unwrap_or(0);
+                        batch_buf.push(BatchMultiSlot {
+                            request_id,
+                            user_index,
+                            second_of_day,
+                            served: Vec::new(),
+                        });
+                    }
+
+                    {
+                        let oracle = &self.user_activity_oracle;
+                        let server_ref: &T = ad_server;
+                        self.thread_pool
+                            .execute_chunks(&mut batch_buf, |_offset, chunk| {
+                                let mut scratch = T::Scratch::default();
+                                let mut selected = Vec::with_capacity(slots_per_visit);
+                                let mut serve_rng = serve_rng_base.clone();
+                                let mut click_rng = click_rng_base.clone();
+
+                                for item in chunk.iter_mut() {
+                                    serve_rng.set_word_pos(
+                                        u128::from(item.request_id) * SERVE_RNG_WORDS_PER_REQUEST,
+                                    );
+                                    selected.clear();
+                                    let user_id = oracle.user_id(item.user_index);
+                                    server_ref.serve_batch_item_readonly(
+                                        item.user_index,
+                                        user_id,
+                                        item.second_of_day,
+                                        slots_per_visit,
+                                        &mut serve_rng,
+                                        &mut scratch,
+                                        &mut selected,
+                                    );
+                                    if !selected.is_empty() {
+                                        click_rng.set_word_pos(
+                                            u128::from(item.request_id)
+                                                * CLICK_RNG_WORDS_PER_REQUEST,
+                                        );
+                                        item.served.reserve(selected.len());
+                                        for (pos, &campaign_index) in selected.iter().enumerate() {
+                                            let clicked = oracle.evaluate_click_with_rng(
+                                                item.user_index,
+                                                server_ref.campaign_category_id(campaign_index),
+                                                server_ref.campaign_advertiser_id(campaign_index),
+                                                &mut click_rng,
+                                            );
+                                            item.served.push((pos + 1, campaign_index, clicked));
+                                        }
+                                    }
+                                }
+                            });
+                    }
+
+                    for item in &batch_buf {
+                        stats.ad_requests += 1;
+                        if item.served.is_empty() {
+                            stats.opportunities += 1;
+                            stats.insufficient_budget += 1;
+                            continue;
+                        }
+                        for &(slot_position, campaign_index, clicked) in &item.served {
+                            stats.opportunities += 1;
+                            if !ad_server.campaign_has_budget(campaign_index) {
+                                stats.insufficient_budget += 1;
+                                continue;
+                            }
+                            let cost =
+                                ad_server.record_impression(day, campaign_index, clicked)?;
+                            on_impression(&BatchImpressionEvent {
+                                day,
+                                request_id: item.request_id,
+                                slot_position,
+                                user_index: item.user_index,
+                                campaign_index,
+                                clicked,
+                            });
+                            stats.impressions += 1;
+                            self.total_impressions_delivered += 1;
+                            if let Some(cost) = cost {
+                                stats.clicks += 1;
+                                stats.spend_cents += cost;
+                            }
+                        }
+                    }
+
+                    req_offset += batch_len;
+                }
+            }
+            Some(target_for_day) => {
+                while stats.impressions < target_for_day {
+                    if user_count == 0 {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no users available ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                    let remaining = (target_for_day - stats.impressions) as usize;
+                    let batch_len = remaining.div_ceil(slots_per_visit).min(batch_size);
+                    let base_impressions = stats.impressions;
+
+                    batch_buf.clear();
+                    for i in 0..batch_len {
+                        let user_index = self.rng.random_range(0..user_count);
+                        let request_id = self.next_request_id;
+                        self.next_request_id += 1;
+                        let second_of_day = if use_pst_diurnal && target_for_day > 0 {
+                            let est = (base_impressions + (i * slots_per_visit) as u64)
+                                .min(target_for_day);
+                            let frac = (est as f64) / (target_for_day as f64);
+                            ((frac * f64::from(SECONDS_PER_DAY)).floor() as u32)
+                                .min(SECONDS_PER_DAY - 1)
+                        } else {
+                            0
+                        };
+                        batch_buf.push(BatchMultiSlot {
+                            request_id,
+                            user_index,
+                            second_of_day,
+                            served: Vec::new(),
+                        });
+                    }
+
+                    {
+                        let oracle = &self.user_activity_oracle;
+                        let server_ref: &T = ad_server;
+                        self.thread_pool
+                            .execute_chunks(&mut batch_buf, |_offset, chunk| {
+                                let mut scratch = T::Scratch::default();
+                                let mut selected = Vec::with_capacity(slots_per_visit);
+                                let mut serve_rng = serve_rng_base.clone();
+                                let mut click_rng = click_rng_base.clone();
+
+                                for item in chunk.iter_mut() {
+                                    serve_rng.set_word_pos(
+                                        u128::from(item.request_id) * SERVE_RNG_WORDS_PER_REQUEST,
+                                    );
+                                    selected.clear();
+                                    let user_id = oracle.user_id(item.user_index);
+                                    server_ref.serve_batch_item_readonly(
+                                        item.user_index,
+                                        user_id,
+                                        item.second_of_day,
+                                        slots_per_visit,
+                                        &mut serve_rng,
+                                        &mut scratch,
+                                        &mut selected,
+                                    );
+                                    if !selected.is_empty() {
+                                        click_rng.set_word_pos(
+                                            u128::from(item.request_id)
+                                                * CLICK_RNG_WORDS_PER_REQUEST,
+                                        );
+                                        item.served.reserve(selected.len());
+                                        for (pos, &campaign_index) in selected.iter().enumerate() {
+                                            let clicked = oracle.evaluate_click_with_rng(
+                                                item.user_index,
+                                                server_ref.campaign_category_id(campaign_index),
+                                                server_ref.campaign_advertiser_id(campaign_index),
+                                                &mut click_rng,
+                                            );
+                                            item.served.push((pos + 1, campaign_index, clicked));
+                                        }
+                                    }
+                                }
+                            });
+                    }
+
+                    let mut batch_delivered = 0u64;
+                    for item in &batch_buf {
+                        if stats.impressions >= target_for_day {
+                            break;
+                        }
+                        stats.ad_requests += 1;
+                        for &(slot_position, campaign_index, clicked) in &item.served {
+                            if stats.impressions >= target_for_day {
+                                break;
+                            }
+                            if !ad_server.campaign_has_budget(campaign_index) {
+                                continue;
+                            }
+                            stats.opportunities += 1;
+                            let cost =
+                                ad_server.record_impression(day, campaign_index, clicked)?;
+                            on_impression(&BatchImpressionEvent {
+                                day,
+                                request_id: item.request_id,
+                                slot_position,
+                                user_index: item.user_index,
+                                campaign_index,
+                                clicked,
+                            });
+                            stats.impressions += 1;
+                            self.total_impressions_delivered += 1;
+                            batch_delivered += 1;
+                            if let Some(cost) = cost {
+                                stats.clicks += 1;
+                                stats.spend_cents += cost;
+                            }
+                        }
+                    }
+
+                    if batch_delivered == 0 {
+                        return Err(invalid(format!(
+                            "impression target cannot be reached on day {day}: no campaigns that can afford the CPC ({} impressions delivered)",
+                            self.total_impressions_delivered
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Total impressions delivered across all days run so far.
     pub fn total_impressions_delivered(&self) -> u64 {
         self.total_impressions_delivered
@@ -632,6 +1471,7 @@ mod tests {
                 target_impressions: Some(1_000),
                 max_click_probability: 0.0,
                 world_model: WorldModel::V0,
+                ..VisitGeneratorConfig::default()
             },
         )
         .unwrap();
@@ -700,6 +1540,7 @@ mod tests {
         assert_eq!(spec.preference_rng_stream, PREFERENCE_RNG_STREAM);
         assert_eq!(spec.max_click_probability, MAX_CLICK_PROBABILITY);
         assert_eq!(spec.default_slots_per_visit, 1);
+        assert_eq!(spec.default_batch_size, 1_000);
         assert_eq!(spec.default_daily_requests, 12_000);
         assert_eq!(spec.default_days, 30);
     }

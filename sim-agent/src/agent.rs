@@ -49,8 +49,10 @@ pub const DEFAULT_SCORING: ScoringStrategy = ads_marketplace_simulation::DEFAULT
 pub const DEFAULT_PACING: PacingStrategy = ads_marketplace_simulation::DEFAULT_PACING;
 /// Default auction bidding strategy (`bidding-basebid`).
 pub const DEFAULT_BIDDING: BiddingStrategy = ads_marketplace_simulation::DEFAULT_BIDDING;
-/// Default ad-server slate size (`20` distinct funded campaigns per request).
+/// Default ad-server slate size (`1` funded campaign per request).
 pub const DEFAULT_SLATE_SIZE: usize = R1_SLATE_SIZE;
+/// Default parallel batch size for statistics updates (`1_000` requests/batch).
+pub const DEFAULT_BATCH_SIZE: usize = ads_marketplace_simulation::DEFAULT_BATCH_SIZE;
 /// Default click-oracle world model (`world-model-v0`).
 pub const DEFAULT_WORLD_MODEL: WorldModel = WORLD_DEFAULT_WORLD_MODEL;
 /// Default artifact output directory (`"output/sim-agent"`).
@@ -77,6 +79,10 @@ const fn default_max_campaign_budget_cents() -> u64 {
 
 const fn default_slate_size() -> usize {
     DEFAULT_SLATE_SIZE
+}
+
+const fn default_batch_size() -> usize {
+    DEFAULT_BATCH_SIZE
 }
 
 /// Configuration for executing a 30-day `sim-agent` run.
@@ -118,12 +124,19 @@ pub struct AgentConfig {
     /// Auction bidding strategy used by the ad-server (default: `bidding-basebid`).
     #[serde(default)]
     pub bidding: BiddingStrategy,
-    /// Maximum distinct funded campaigns served per ad-server request (default: `20`).
+    /// Maximum distinct funded campaigns served per ad-server request (default: `1`).
     #[serde(default = "default_slate_size")]
     pub slate_size: usize,
     /// Click-oracle world model (`world-model-v0` or `world-model-v1`).
     #[serde(default)]
     pub world_model: WorldModel,
+    /// Number of visitor requests executed in parallel per batch before updating statistics
+    /// (default: `1_000`; set to `1` for strictly sequential 1-by-1 execution).
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    /// Optional worker thread pool size (`None` uses the host's maximum useful parallelism).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -144,6 +157,8 @@ impl Default for AgentConfig {
             bidding: DEFAULT_BIDDING,
             slate_size: DEFAULT_SLATE_SIZE,
             world_model: DEFAULT_WORLD_MODEL,
+            batch_size: DEFAULT_BATCH_SIZE,
+            threads: None,
         }
     }
 }
@@ -165,6 +180,8 @@ impl AgentConfig {
             bidding: self.bidding,
             slate_size: self.slate_size,
             world_model: self.world_model,
+            batch_size: self.batch_size,
+            threads: self.threads,
         }
     }
 }

@@ -245,7 +245,7 @@ pub struct WorldModelV1Params {
     group_effects: HashMap<String, EffectPair>,
     category_effects: HashMap<String, EffectPair>,
     advertiser_effects: HashMap<String, EffectPair>,
-    combo_effects: HashMap<(String, String), EffectPair>,
+    combo_effects: HashMap<String, HashMap<String, EffectPair>>,
 }
 
 impl WorldModelV1Params {
@@ -285,7 +285,8 @@ impl WorldModelV1Params {
         }
 
         let mut advertiser_effects = HashMap::with_capacity(advertisers.len());
-        let mut combo_effects = HashMap::new();
+        let mut combo_effects: HashMap<String, HashMap<String, EffectPair>> =
+            HashMap::with_capacity(advertisers.len());
         for adv in advertisers {
             let adv_shift = sample_standard_normal(&mut rng) * V1_ADVERTISER_SHIFT_STD;
             let adv_noise_std = rng.random_range(V1_ADVERTISER_NOISE_MIN..=V1_ADVERTISER_NOISE_MAX);
@@ -298,14 +299,12 @@ impl WorldModelV1Params {
             );
 
             let mut seen_cats = HashSet::new();
+            let adv_combos = combo_effects.entry(adv.id.clone()).or_default();
             for item in &adv.catalog {
                 if seen_cats.insert(item.category_id.as_str()) {
                     let shift = sample_standard_normal(&mut rng) * V1_COMBO_SHIFT_STD;
                     let noise_std = rng.random_range(V1_COMBO_NOISE_MIN..=V1_COMBO_NOISE_MAX);
-                    combo_effects.insert(
-                        (adv.id.clone(), item.category_id.clone()),
-                        EffectPair { shift, noise_std },
-                    );
+                    adv_combos.insert(item.category_id.clone(), EffectPair { shift, noise_std });
                 }
             }
         }
@@ -372,7 +371,8 @@ impl WorldModelV1Params {
             });
         let ac = self
             .combo_effects
-            .get(&(advertiser_id.to_owned(), category_id.to_owned()))
+            .get(advertiser_id)
+            .and_then(|cats| cats.get(category_id))
             .copied()
             .unwrap_or(EffectPair {
                 shift: 0.0,
@@ -423,11 +423,8 @@ impl WorldModelV1Params {
                 shift += e.shift;
                 noise_var += e.noise_std * e.noise_std;
             }
-            // Fast lookup via temporary key only when advertiser_id is present and combos exist.
-            if !self.combo_effects.is_empty()
-                && let Some(e) = self
-                    .combo_effects
-                    .get(&(advertiser_id.to_owned(), category_id.to_owned()))
+            if let Some(adv_combos) = self.combo_effects.get(advertiser_id)
+                && let Some(e) = adv_combos.get(category_id)
             {
                 shift += e.shift;
                 noise_var += e.noise_std * e.noise_std;
@@ -548,6 +545,7 @@ pub struct UserActivityOracle {
     max_click_probability: f64,
     world_model: WorldModel,
     v1_params: Option<WorldModelV1Params>,
+    click_seed: u64,
     rng: ChaCha8Rng,
 }
 
@@ -612,6 +610,7 @@ impl UserActivityOracle {
             max_click_probability,
             world_model,
             v1_params: resolved_v1_params,
+            click_seed: seed,
             rng,
         })
     }
@@ -834,6 +833,55 @@ impl UserActivityOracle {
         Ok(self.draw_impression_probability(idx, category_id, advertiser_id))
     }
 
+    /// Return a freshly initialized ChaCha8 RNG keyed for this oracle's click stream
+    /// (`CLICK_RNG_STREAM`), suitable for deterministic per-request `set_word_pos` seeking
+    /// across worker threads.
+    #[inline]
+    pub fn click_rng_base(&self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.click_seed);
+        rng.set_stream(CLICK_RNG_STREAM);
+        rng
+    }
+
+    #[inline]
+    fn draw_impression_probability_with_rng(
+        &self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+        rng: &mut ChaCha8Rng,
+    ) -> f64 {
+        let preferred = self.is_preferred(idx, category_id);
+        match self.world_model {
+            WorldModel::V0 => {
+                if preferred {
+                    self.max_click_probability
+                } else {
+                    0.0
+                }
+            }
+            WorldModel::V1 => {
+                let base_p = self.v1_base_probability(preferred);
+                if base_p <= 0.0 {
+                    return 0.0;
+                }
+                if base_p >= 1.0 {
+                    return 1.0;
+                }
+                let effect = self
+                    .v1_params
+                    .as_ref()
+                    .map(|p| p.combined_effect(category_id, advertiser_id))
+                    .unwrap_or(EffectPair {
+                        shift: 0.0,
+                        noise_std: 0.0,
+                    });
+                let eps = sample_standard_normal(rng);
+                sigmoid(logit(base_p) + effect.shift + effect.noise_std * eps)
+            }
+        }
+    }
+
     #[inline]
     fn draw_impression_probability(
         &mut self,
@@ -868,6 +916,51 @@ impl UserActivityOracle {
                     });
                 let eps = sample_standard_normal(&mut self.rng);
                 sigmoid(logit(base_p) + effect.shift + effect.noise_std * eps)
+            }
+        }
+    }
+
+    /// Read-only thread-safe click evaluation using an explicit caller-provided RNG (used by
+    /// parallel batch workers).
+    #[inline]
+    pub fn evaluate_click_with_rng(
+        &self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+        rng: &mut ChaCha8Rng,
+    ) -> bool {
+        let prob = self.draw_impression_probability_with_rng(idx, category_id, advertiser_id, rng);
+        if prob <= 0.0 {
+            false
+        } else {
+            rng.random_bool(prob)
+        }
+    }
+
+    /// Read-only thread-safe click evaluation seeking `rng` to `word_pos` lazily only when a
+    /// random draw is actually required (avoids flushing ChaCha8 state on 0%-CTR non-preferred
+    /// impressions under [`WorldModel::V0`]).
+    #[inline]
+    pub fn evaluate_click_at_word_pos(
+        &self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+        word_pos: u128,
+        rng: &mut ChaCha8Rng,
+    ) -> bool {
+        match self.world_model {
+            WorldModel::V0 => {
+                if self.max_click_probability <= 0.0 || !self.is_preferred(idx, category_id) {
+                    return false;
+                }
+                rng.set_word_pos(word_pos);
+                rng.random_bool(self.max_click_probability)
+            }
+            WorldModel::V1 => {
+                rng.set_word_pos(word_pos);
+                self.evaluate_click_with_rng(idx, category_id, advertiser_id, rng)
             }
         }
     }

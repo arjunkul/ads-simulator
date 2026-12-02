@@ -11,6 +11,7 @@
 
 pub mod marketplace;
 mod taxonomy;
+pub mod thread_pool;
 pub mod timestamp;
 pub mod user_activity_oracle;
 pub mod visit_generator;
@@ -21,6 +22,7 @@ pub use marketplace::{
     MarketplaceSpec, ORGANIC_PER_CATEGORY, SCHEMA_VERSION, TAXONOMY_GROUP_COUNT, USER_COUNT, User,
     generate_marketplace, marketplace_spec, taxonomy,
 };
+pub use thread_pool::{BatchThreadPool, default_thread_count};
 pub use timestamp::{
     HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL,
     sample_pst_second_of_day,
@@ -33,7 +35,8 @@ pub use user_activity_oracle::{
     user_activity_oracle_spec,
 };
 pub use visit_generator::{
-    AdServingTarget, DEFAULT_DAILY_REQUESTS, DEFAULT_DAYS, DEFAULT_SEED as VISIT_DEFAULT_SEED,
-    DEFAULT_SLOTS_PER_VISIT, DayGenerationStats, GeneratedImpression, RNG_STREAM, VisitGenerator,
-    VisitGeneratorConfig, VisitGeneratorSpec, visit_generator_spec,
+    AdServingTarget, BatchImpressionEvent, DEFAULT_BATCH_SIZE, DEFAULT_DAILY_REQUESTS,
+    DEFAULT_DAYS, DEFAULT_SEED as VISIT_DEFAULT_SEED, DEFAULT_SLOTS_PER_VISIT, DayGenerationStats,
+    GeneratedImpression, ParallelAdServingTarget, RNG_STREAM, VisitGenerator, VisitGeneratorConfig,
+    VisitGeneratorSpec, visit_generator_spec,
 };

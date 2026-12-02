@@ -284,14 +284,16 @@ pub fn build_catalog() -> SimulatorCatalog {
             stage: "World Generation".into(),
             source_files: vec![
                 "world-generator/src/visit_generator.rs".into(),
+                "world-generator/src/thread_pool.rs".into(),
                 "world-generator/src/timestamp.rs".into(),
                 "simulation/src/bin/visit_generator.rs".into(),
             ],
-            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with optional PST diurnal timestamps, drives AdServer::serve_ads(user_id) via AdServingTarget, and coordinates click feedback.".into(),
+            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with optional PST diurnal timestamps, executes parallel batches of 1,000 requests on a host-sized thread pool, and commits statistics per batch.".into(),
             parameters: vec![
                 param("user_independent_arrivals", "Preference-Independent Visit Arrivals", visit.user_independent_arrivals, "bool"),
                 param("default_days", "Simulation Horizon", visit.default_days, "days"),
                 param("default_slots_per_visit", "Ad Slots / Visitor", visit.default_slots_per_visit, "slots / visit"),
+                param("default_batch_size", "Parallel Batch Size", visit.default_batch_size, "requests / batch"),
                 param("default_daily_requests", "Default Daily Ad Requests", visit.default_daily_requests, "requests/day"),
                 param("rng_stream", "Visit Arrival RNG Stream", format!("ChaCha8 Stream {}", visit.rng_stream), "stream"),
                 param("default_seed", "Default Seed", visit.default_seed, "u64"),

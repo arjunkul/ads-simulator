@@ -32,7 +32,8 @@ use ads_ml::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use world_generator::{
-    CLICK_RNG_STREAM as WORLD_CLICK_RNG_STREAM, DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT,
+    CLICK_RNG_STREAM as WORLD_CLICK_RNG_STREAM, DEFAULT_BATCH_SIZE as WORLD_DEFAULT_BATCH_SIZE,
+    DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT,
     DEFAULT_WORLD_MODEL as WORLD_DEFAULT_WORLD_MODEL, Item,
     MAX_CLICK_PROBABILITY as WORLD_MAX_CLICK_PROBABILITY, Marketplace, VisitGenerator,
     VisitGeneratorConfig, WorldModel,
@@ -52,6 +53,7 @@ pub const DEFAULT_SCORING: ScoringStrategy = SERVER_DEFAULT_SCORING;
 pub const DEFAULT_PACING: PacingStrategy = SERVER_DEFAULT_PACING;
 pub const DEFAULT_BIDDING: BiddingStrategy = SERVER_DEFAULT_BIDDING;
 pub const DEFAULT_SLATE_SIZE: usize = R1_SLATE_SIZE;
+pub const DEFAULT_BATCH_SIZE: usize = WORLD_DEFAULT_BATCH_SIZE;
 pub const DEFAULT_WORLD_MODEL: WorldModel = WORLD_DEFAULT_WORLD_MODEL;
 pub const CLICK_RNG_STREAM: u64 = WORLD_CLICK_RNG_STREAM;
 
@@ -65,6 +67,10 @@ const fn default_max_campaign_budget_cents() -> u64 {
 
 const fn default_slate_size() -> usize {
     DEFAULT_SLATE_SIZE
+}
+
+const fn default_batch_size() -> usize {
+    DEFAULT_BATCH_SIZE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -87,6 +93,8 @@ pub struct SimulationSpec {
     #[serde(default)]
     pub default_bidding: BiddingStrategy,
     pub default_slate_size: usize,
+    #[serde(default = "default_batch_size")]
+    pub default_batch_size: usize,
     pub default_daily_requests: usize,
     #[serde(default)]
     pub default_world_model: WorldModel,
@@ -109,6 +117,7 @@ pub const fn simulation_spec() -> SimulationSpec {
         default_pacing: DEFAULT_PACING,
         default_bidding: DEFAULT_BIDDING,
         default_slate_size: DEFAULT_SLATE_SIZE,
+        default_batch_size: DEFAULT_BATCH_SIZE,
         default_daily_requests: DEFAULT_DAILY_REQUESTS,
         default_world_model: DEFAULT_WORLD_MODEL,
     }
@@ -141,6 +150,13 @@ pub struct Config {
     pub slate_size: usize,
     #[serde(default)]
     pub world_model: WorldModel,
+    /// Number of visitor requests processed in parallel per batch before updating statistics
+    /// (default: `1_000`; set to `1` for strictly sequential 1-by-1 execution).
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+    /// Optional worker thread pool size (`None` uses the host's maximum useful parallelism).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<usize>,
 }
 
 impl Config {
@@ -173,6 +189,8 @@ impl Default for Config {
             bidding: DEFAULT_BIDDING,
             slate_size: DEFAULT_SLATE_SIZE,
             world_model: DEFAULT_WORLD_MODEL,
+            batch_size: DEFAULT_BATCH_SIZE,
+            threads: None,
         }
     }
 }
@@ -582,12 +600,38 @@ pub fn run_with_log_dir<'a>(
             preference_seed: Some(marketplace.seed.cast_unsigned()),
             days: DAYS,
             slots_per_visit: DEFAULT_SLOTS_PER_VISIT,
+            batch_size: config.batch_size,
+            threads: config.threads,
             daily_requests: DEFAULT_DAILY_REQUESTS,
             target_impressions: config.impressions,
             max_click_probability: MAX_CLICK_PROBABILITY,
             world_model: config.world_model,
         },
     )?;
+
+    // Precompute lightweight campaign metadata once when JSONL logging is enabled so the
+    // batch-commit callback never touches hash maps or clones strings.
+    let campaign_log_meta: Vec<(String, String, String, String, u32, u64)> = if write_daily_jsonl {
+        ad_server
+            .campaigns()
+            .iter()
+            .map(|c| {
+                let &(_, item) = item_lookup
+                    .get(&(c.advertiser_id.as_str(), c.ad_item_id.as_str()))
+                    .expect("ad server only emits known catalog items");
+                (
+                    c.id.clone(),
+                    c.advertiser_id.clone(),
+                    c.ad_item_id.clone(),
+                    c.category_id.clone(),
+                    item.price_cents,
+                    ad_server.cpc_cents(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut days = Vec::with_capacity(DAYS);
     let mut totals = Activity::default();
@@ -606,39 +650,30 @@ pub fn run_with_log_dir<'a>(
         };
         let mut write_err: Option<Error> = None;
 
-        let day_stats = visit_generator.run_day(day, &mut ad_server, |impression| {
+        let day_stats = visit_generator.run_day_parallel(day, &mut ad_server, |event| {
             if use_ml_scoring {
-                if let (Some(&u_idx), Some(&k_idx)) = (
-                    user_idx_map.get(impression.user_id.as_str()),
-                    camp_idx_map.get(impression.ad.campaign_id.as_str()),
-                ) {
-                    let slot = &mut ml_counts[u_idx * num_campaigns + k_idx];
-                    slot.0 += 1;
-                    if impression.clicked {
-                        slot.1 += 1;
-                    }
+                let slot = &mut ml_counts[event.user_index * num_campaigns + event.campaign_index];
+                slot.0 += 1;
+                if event.clicked {
+                    slot.1 += 1;
                 }
             }
             if let Some(writer) = day_writer.as_mut() {
                 if write_err.is_none() {
-                    let &(_, item) = item_lookup
-                        .get(&(
-                            impression.ad.advertiser_id.as_str(),
-                            impression.ad.ad_item_id.as_str(),
-                        ))
-                        .expect("ad server only emits known catalog items");
+                    let (camp_id, adv_id, item_id, cat_id, price_cents, cpc_cents) =
+                        &campaign_log_meta[event.campaign_index];
                     let rec = ImpressionClickRef {
                         day,
-                        user_id: impression.user_id.as_str(),
+                        user_id: user_ids[event.user_index].as_str(),
                         organic_item_id: "",
                         organic_category_id: "",
-                        campaign_id: impression.ad.campaign_id.as_str(),
-                        advertiser_id: impression.ad.advertiser_id.as_str(),
-                        ad_item_id: impression.ad.ad_item_id.as_str(),
-                        ad_category_id: impression.ad.category_id.as_str(),
-                        ad_price_cents: item.price_cents,
-                        cpc_cents: impression.ad.cpc_cents,
-                        clicked: impression.clicked,
+                        campaign_id: camp_id.as_str(),
+                        advertiser_id: adv_id.as_str(),
+                        ad_item_id: item_id.as_str(),
+                        ad_category_id: cat_id.as_str(),
+                        ad_price_cents: *price_cents,
+                        cpc_cents: *cpc_cents,
+                        clicked: event.clicked,
                     };
                     if let Err(err) = writer.write_ref(&rec) {
                         write_err = Some(err);
@@ -861,6 +896,8 @@ mod tests {
             bidding: BiddingStrategy::Basebid,
             slate_size: R1_SLATE_SIZE,
             world_model: super::DEFAULT_WORLD_MODEL,
+            batch_size: super::DEFAULT_BATCH_SIZE,
+            threads: None,
         };
         let report = run(&marketplace, config).unwrap();
         assert_eq!(report, run(&marketplace, config).unwrap());
@@ -1007,8 +1044,40 @@ mod tests {
                 bidding: BiddingStrategy::Basebid,
                 slate_size: R1_SLATE_SIZE,
                 world_model: super::DEFAULT_WORLD_MODEL,
+                batch_size: super::DEFAULT_BATCH_SIZE,
+                threads: None,
             }
         );
+    }
+
+    #[test]
+    fn parallel_batch_is_deterministic_across_thread_counts() {
+        let marketplace = generate_marketplace(42);
+        let base = Config {
+            seed: 42,
+            campaign_budget_cents: Some(10_000),
+            cpc_cents: 100,
+            impressions: Some(60_000),
+            retrieval: RetrievalStrategy::RetrieveV0,
+            ranker: RankerStrategy::R2,
+            scoring: ScoringStrategy::S1,
+            pacing: PacingStrategy::Pacing1,
+            bidding: BiddingStrategy::AutobidV0,
+            world_model: super::WorldModel::V1,
+            batch_size: 1_000,
+            ..Config::default()
+        };
+
+        let r1 = run(&marketplace, Config { threads: Some(1), ..base }).unwrap();
+        let r2 = run(&marketplace, Config { threads: Some(2), ..base }).unwrap();
+        let r8 = run(&marketplace, Config { threads: Some(8), ..base }).unwrap();
+
+        assert_eq!(r1.summary, r2.summary);
+        assert_eq!(r1.days, r2.days);
+        assert_eq!(r1.campaigns, r2.campaigns);
+        assert_eq!(r1.summary, r8.summary);
+        assert_eq!(r1.days, r8.days);
+        assert_eq!(r1.campaigns, r8.campaigns);
     }
 
     #[test]

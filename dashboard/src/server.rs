@@ -732,6 +732,7 @@ fn handle_sim_run(body: &[u8], state: &Arc<RwLock<DashboardState>>) -> HttpRespo
         bidding,
         slate_size,
         world_model,
+        ..AgentConfig::default()
     };
 
     let run_result = match run_simulation(&config) {

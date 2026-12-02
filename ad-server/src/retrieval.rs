@@ -114,6 +114,15 @@ pub trait CampaignRetriever: Send + Sync {
         rng: &mut ChaCha8Rng,
     ) -> &'a [usize];
 
+    /// Read-only thread-safe retrieval writing up to the candidate limit into `out` without
+    /// mutating index buffers (used by parallel batch serving workers).
+    fn retrieve_readonly(
+        &self,
+        request: &RetrievalRequest<'_>,
+        rng: &mut ChaCha8Rng,
+        out: &mut Vec<usize>,
+    );
+
     /// Incrementally update index membership when a campaign's remaining budget changes.
     fn on_budget_update(&mut self, campaign_index: usize, remaining_budget_cents: u64);
 
@@ -230,6 +239,47 @@ impl CampaignRetriever for ActiveBudgetRetriever {
             self.active.swap(i, self.swap_buf[i]);
         }
         &self.sample_buf
+    }
+
+    #[inline]
+    fn retrieve_readonly(
+        &self,
+        _request: &RetrievalRequest<'_>,
+        rng: &mut ChaCha8Rng,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let n = self.active.len();
+        let k = n.min(self.max_candidates);
+        if k == 0 {
+            return;
+        }
+        if k == n {
+            out.extend_from_slice(&self.active);
+            return;
+        }
+        if k <= RETRIEVE_V0_MAX_CANDIDATES {
+            // Floyd's algorithm: exact uniform subset sample without replacement in O(k^2) stack
+            // ops (k <= 20) with zero heap allocations and zero mutation of `self.active`.
+            // Downstream rankers are order-invariant (R1 samples uniformly; R2/R3 score all
+            // candidates with independent random tie-breakers), so no extra shuffle is needed.
+            let mut chosen = [0usize; RETRIEVE_V0_MAX_CANDIDATES];
+            let mut len = 0usize;
+            for i in (n - k)..n {
+                let j = rng.random_range(0..=i);
+                let pick = if chosen[..len].contains(&j) { i } else { j };
+                chosen[len] = pick;
+                len += 1;
+            }
+            for &pos in &chosen[..k] {
+                out.push(self.active[pos]);
+            }
+        } else {
+            let positions = rand::seq::index::sample(rng, n, k);
+            for pos in positions.iter() {
+                out.push(self.active[pos]);
+            }
+        }
     }
 
     #[inline]
