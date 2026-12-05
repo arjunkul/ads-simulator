@@ -7,30 +7,35 @@
 //! 2. **User activity oracle ([`UserActivityOracle`], `CLICK_RNG_STREAM`)**: supports selectable
 //!    world models ([`WorldModel`]):
 //!    - [`WorldModel::V0`]: binary category-match Bernoulli oracle (`MAX_CLICK_PROBABILITY` = 4%
-//!      if the ad's category is among the user's preferred categories, `0%` otherwise).
+//!      if the ad's category is among the user's preferred categories, `0%` otherwise) with static
+//!      preferences.
 //!    - [`WorldModel::V1`]: hierarchical noisy logit oracle injecting static CTR shifts and
 //!      varying per-impression stochastic noise across each retail group, category, and
-//!      `(advertiser, category)` combo, with non-zero background CTR on non-preferred categories.
+//!      `(advertiser, category)` combo, with non-zero background CTR on non-preferred categories
+//!      and static preferences.
+//!    - [`WorldModel::V2`]: [`WorldModel::V1`] noisy hierarchical logit oracle plus time-varying
+//!      daily user preference drift (50% daily chance of perturbing the preference distribution).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Error, ErrorKind};
 use std::str::FromStr;
 
-use rand::seq::index;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::marketplace::{Advertiser, Category, Item, Marketplace};
 use crate::timestamp::Weekday;
+pub use crate::user_preferences::{
+    DEFAULT_DAILY_PERTURBATION_PROBABILITY, DEFAULT_PERTURBED_SLOTS_PER_USER,
+    DEFAULT_PERTURBED_USER_FRACTION, DailyPerturbationEvent, INTEREST_COUNT,
+    PREFERENCE_DRIFT_RNG_STREAM, PREFERENCE_RNG_STREAM, PreferenceDriftConfig,
+    UserPreferenceModel, UserPreferenceProfile, generate_user_preferences, score_preference,
+};
 
-/// Number of distinct preferred categories assigned to each visitor.
-pub const INTEREST_COUNT: usize = 5;
 /// ChaCha8 RNG stream for the visitor [`UserActivityOracle`] click & noise draws.
 pub const CLICK_RNG_STREAM: u64 = 2;
-/// ChaCha8 RNG stream for generating visitor preferred categories.
-pub const PREFERENCE_RNG_STREAM: u64 = 3;
 /// ChaCha8 RNG stream for generating `world-model-v1` hierarchical shift and noise parameters.
 pub const WORLD_MODEL_RNG_STREAM: u64 = 4;
 /// Click probability when a served ad matches one of the visiting user's preferred categories.
@@ -59,11 +64,12 @@ const V1_COMBO_SHIFT_STD: f64 = 0.18;
 const V1_COMBO_NOISE_MIN: f64 = 0.12;
 const V1_COMBO_NOISE_MAX: f64 = 0.20;
 
-/// Click-oracle world model version governing shopper click probabilities and noise injection.
+/// Click-oracle world model version governing shopper click probabilities, noise injection, and
+/// time-varying preference drift.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorldModel {
     /// `world-model-v0`: Binary category-match oracle (`4%` preferred / `0%` non-preferred,
-    /// scaled by `(1 - weekend_ctr_drop_rate)` on weekends).
+    /// scaled by `(1 - weekend_ctr_drop_rate)` on weekends) with static preferences.
     #[default]
     #[serde(
         rename = "world-model-v0",
@@ -75,7 +81,7 @@ pub enum WorldModel {
     V0,
     /// `world-model-v1`: Hierarchical logit oracle with per-(group, category, advertiser) static
     /// CTR shifts, varying per-impression stochastic noise, noisy non-preferred background CTR,
-    /// and weekend CTR mean scaling.
+    /// weekend CTR mean scaling, and static preferences.
     #[serde(
         rename = "world-model-v1",
         alias = "v1",
@@ -84,19 +90,44 @@ pub enum WorldModel {
         alias = "world-model v1"
     )]
     V1,
+    /// `world-model-v2`: `world-model-v1` noisy hierarchical logit oracle plus time-varying daily
+    /// user preference drift (50% daily chance of perturbing the preference distribution).
+    #[serde(
+        rename = "world-model-v2",
+        alias = "v2",
+        alias = "V2",
+        alias = "world_model_v2",
+        alias = "world-model v2"
+    )]
+    V2,
 }
 
 impl WorldModel {
     /// All registered world models in version order.
     pub const fn all() -> &'static [WorldModel] {
-        &[WorldModel::V0, WorldModel::V1]
+        &[WorldModel::V0, WorldModel::V1, WorldModel::V2]
     }
 
-    /// Canonical identifier (`"world-model-v0"` or `"world-model-v1"`).
+    /// True if this world model enables daily time-varying user preference perturbation (`V2`).
+    pub const fn has_preference_drift(self) -> bool {
+        matches!(self, WorldModel::V2)
+    }
+
+    /// Default [`PreferenceDriftConfig`] for this world model (`static_preferences` for `V0`/`V1`,
+    /// 50% daily perturbation for `V2`).
+    pub const fn default_preference_drift(self) -> PreferenceDriftConfig {
+        match self {
+            WorldModel::V0 | WorldModel::V1 => PreferenceDriftConfig::static_preferences(),
+            WorldModel::V2 => PreferenceDriftConfig::default_drift(),
+        }
+    }
+
+    /// Canonical identifier (`"world-model-v0"`, `"world-model-v1"`, or `"world-model-v2"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             WorldModel::V0 => "world-model-v0",
             WorldModel::V1 => "world-model-v1",
+            WorldModel::V2 => "world-model-v2",
         }
     }
 
@@ -105,6 +136,7 @@ impl WorldModel {
         match self {
             WorldModel::V0 => "World Model v0 (Binary Category Oracle)",
             WorldModel::V1 => "World Model v1 (Noisy Hierarchical Oracle)",
+            WorldModel::V2 => "World Model v2 (Noisy Hierarchical + Daily Preference Drift)",
         }
     }
 
@@ -112,10 +144,13 @@ impl WorldModel {
     pub const fn description(self) -> &'static str {
         match self {
             WorldModel::V0 => {
-                "Binary category-match Bernoulli click model: 4.0% on user preferred categories (0.0% otherwise), reduced by 20% on weekends"
+                "Binary category-match Bernoulli click model: 4.0% on user preferred categories (0.0% otherwise), reduced by 20% on weekends, with static preferences"
             }
             WorldModel::V1 => {
-                "Hierarchical logit click model injecting static CTR shifts and varying per-impression stochastic noise per retail group, category, and advertiser combo, with non-zero background CTR and 20% lower CTR means on weekends"
+                "Hierarchical logit click model injecting static CTR shifts and varying per-impression stochastic noise per retail group, category, and advertiser combo, with non-zero background CTR, 20% lower CTR means on weekends, and static preferences"
+            }
+            WorldModel::V2 => {
+                "world-model-v1 noisy hierarchical logit click model plus time-varying user preferences: every day (day >= 2) has a 50% chance to perturb the shopper preference distribution"
             }
         }
     }
@@ -128,6 +163,9 @@ impl WorldModel {
             }
             WorldModel::V1 => {
                 "p(click | u, g, c, a, d) = m_wknd(d) * sigmoid(logit(p_base(u, c)) + mu_{g,c,a} + sigma_{g,c,a} * N(0,1))"
+            }
+            WorldModel::V2 => {
+                "p(click | u, g, c, a, d) = m_wknd(d) * sigmoid(logit(p_base(u, c, d)) + mu_{g,c,a} + sigma_{g,c,a} * N(0,1)); P(drift_d) = 0.50"
             }
         }
     }
@@ -147,8 +185,9 @@ impl FromStr for WorldModel {
         match normalized.as_str() {
             "v0" | "world-model-v0" | "binary" => Ok(WorldModel::V0),
             "v1" | "world-model-v1" | "noisy" => Ok(WorldModel::V1),
+            "v2" | "world-model-v2" | "drift" => Ok(WorldModel::V2),
             other => Err(format!(
-                "unknown world model '{other}' (supported: world-model-v0/v0, world-model-v1/v1)"
+                "unknown world model '{other}' (supported: world-model-v0/v0, world-model-v1/v1, world-model-v2/v2)"
             )),
         }
     }
@@ -174,10 +213,12 @@ pub struct UserActivityOracleSpec {
     pub interest_count: usize,
     pub click_rng_stream: u64,
     pub preference_rng_stream: u64,
+    pub preference_drift_rng_stream: u64,
     pub world_model_rng_stream: u64,
     pub max_click_probability: f64,
     pub v1_non_preferred_base_ctr: f64,
     pub default_weekend_ctr_drop_rate: f64,
+    pub default_daily_perturbation_probability: f64,
 }
 
 /// Return the live compiled specification of the `user_activity_oracle` module.
@@ -199,26 +240,12 @@ pub fn user_activity_oracle_spec() -> UserActivityOracleSpec {
         interest_count: INTEREST_COUNT,
         click_rng_stream: CLICK_RNG_STREAM,
         preference_rng_stream: PREFERENCE_RNG_STREAM,
+        preference_drift_rng_stream: PREFERENCE_DRIFT_RNG_STREAM,
         world_model_rng_stream: WORLD_MODEL_RNG_STREAM,
         max_click_probability: MAX_CLICK_PROBABILITY,
         v1_non_preferred_base_ctr: V1_NON_PREFERRED_BASE_CTR,
         default_weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
-    }
-}
-
-/// A visitor's preferred product categories owned by `world-generator::user_activity_oracle`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserPreferenceProfile {
-    pub user_id: String,
-    pub preferred_category_ids: Vec<String>,
-}
-
-/// Return `1.0` for an item in one of the visitor's preferred categories, or `0.0` otherwise.
-pub fn score_preference(profile: &UserPreferenceProfile, item: &Item) -> f64 {
-    if profile.preferred_category_ids.contains(&item.category_id) {
-        1.0
-    } else {
-        0.0
+        default_daily_perturbation_probability: DEFAULT_DAILY_PERTURBATION_PROBABILITY,
     }
 }
 
@@ -474,73 +501,13 @@ fn sample_standard_normal(rng: &mut impl Rng) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
 }
 
-/// Deterministically generate [`UserPreferenceProfile`]s assigning [`INTEREST_COUNT`] distinct
-/// preferred categories (or all available categories if fewer than [`INTEREST_COUNT`]) to each
-/// user ID on [`PREFERENCE_RNG_STREAM`].
-pub fn generate_user_preferences(
-    user_ids: &[String],
-    category_ids: &[String],
-    seed: u64,
-) -> Result<Vec<UserPreferenceProfile>, Error> {
-    let mut seen_users = HashSet::with_capacity(user_ids.len());
-    for uid in user_ids {
-        if !seen_users.insert(uid.as_str()) {
-            return Err(invalid(format!("duplicate user ID {uid}")));
-        }
-    }
-
-    let mut seen_categories = HashSet::with_capacity(category_ids.len());
-    for cid in category_ids {
-        if !seen_categories.insert(cid.as_str()) {
-            return Err(invalid(format!("duplicate category ID {cid}")));
-        }
-    }
-
-    if user_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    if category_ids.is_empty() {
-        return Err(invalid(
-            "cannot generate user preferences with zero categories",
-        ));
-    }
-
-    let k = INTEREST_COUNT.min(category_ids.len());
-    let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    rng.set_stream(PREFERENCE_RNG_STREAM);
-
-    let mut preference_sets = HashSet::with_capacity(user_ids.len());
-    let mut profiles = Vec::with_capacity(user_ids.len());
-
-    for uid in user_ids {
-        let mut attempts = 0usize;
-        let indices = loop {
-            let mut sample = index::sample(&mut rng, category_ids.len(), k).into_vec();
-            sample.sort_unstable();
-            attempts += 1;
-            if preference_sets.insert(sample.clone()) || attempts >= 64 {
-                break sample;
-            }
-        };
-        let preferred_category_ids = indices
-            .into_iter()
-            .map(|i| category_ids[i].clone())
-            .collect();
-        profiles.push(UserPreferenceProfile {
-            user_id: uid.clone(),
-            preferred_category_ids,
-        });
-    }
-
-    Ok(profiles)
-}
-
 /// User activity oracle modeling whether a visiting shopper clicks a served ad.
 ///
-/// Owns each visitor's [`UserPreferenceProfile`] and uses a dedicated ChaCha8 RNG stream
-/// (`CLICK_RNG_STREAM`) independent from visit generation (`RNG_STREAM`), preference generation
-/// (`PREFERENCE_RNG_STREAM`), world-model parameter generation (`WORLD_MODEL_RNG_STREAM`), and
-/// ad-server ranking (Stream 0).
+/// Owns a time-varying [`UserPreferenceModel`] (initial preferences on `PREFERENCE_RNG_STREAM`,
+/// daily 50% preference-distribution perturbations on `PREFERENCE_DRIFT_RNG_STREAM`) and uses a
+/// dedicated ChaCha8 RNG stream (`CLICK_RNG_STREAM`) independent from visit generation
+/// (`RNG_STREAM`), world-model parameter generation (`WORLD_MODEL_RNG_STREAM`), and ad-server
+/// ranking (Stream 0).
 ///
 /// - Under [`WorldModel::V0`], an ad in one of the user's preferred categories clicks with
 ///   probability `max_click_probability` (default `4%`), and `0%` otherwise.
@@ -549,8 +516,7 @@ pub fn generate_user_preferences(
 ///   logit noise scaled by that combo's noise level, and non-preferred categories have a noisy
 ///   non-zero background CTR (`V1_NON_PREFERRED_BASE_CTR` = `0.2%`).
 pub struct UserActivityOracle {
-    profiles: Vec<UserPreferenceProfile>,
-    user_index: HashMap<String, usize>,
+    preference_model: UserPreferenceModel,
     max_click_probability: f64,
     weekend_ctr_drop_rate: f64,
     current_weekday: Weekday,
@@ -586,44 +552,60 @@ impl UserActivityOracle {
         world_model: WorldModel,
         v1_params: Option<WorldModelV1Params>,
     ) -> Result<Self, Error> {
+        let preference_model = UserPreferenceModel::new(
+            profiles,
+            Vec::new(),
+            seed,
+            world_model.default_preference_drift(),
+        )?;
+        Self::with_preference_model(
+            preference_model,
+            seed,
+            max_click_probability,
+            world_model,
+            v1_params,
+        )
+    }
+
+    /// Construct a new [`UserActivityOracle`] backed by a caller-supplied [`UserPreferenceModel`].
+    pub fn with_preference_model(
+        preference_model: UserPreferenceModel,
+        click_seed: u64,
+        max_click_probability: f64,
+        world_model: WorldModel,
+        v1_params: Option<WorldModelV1Params>,
+    ) -> Result<Self, Error> {
         if !max_click_probability.is_finite() || !(0.0..=1.0).contains(&max_click_probability) {
             return Err(invalid(
                 "max_click_probability must be finite and within [0.0, 1.0]",
             ));
         }
 
-        let mut user_index = HashMap::with_capacity(profiles.len());
-        for (idx, profile) in profiles.iter().enumerate() {
-            if user_index.insert(profile.user_id.clone(), idx).is_some() {
-                return Err(invalid(format!("duplicate user ID {}", profile.user_id)));
-            }
-        }
-
         let resolved_v1_params = match world_model {
             WorldModel::V0 => None,
-            WorldModel::V1 => Some(v1_params.unwrap_or_else(|| {
-                let mut cats: Vec<String> = profiles
+            WorldModel::V1 | WorldModel::V2 => Some(v1_params.unwrap_or_else(|| {
+                let mut cats: Vec<String> = preference_model
+                    .profiles()
                     .iter()
                     .flat_map(|p| p.preferred_category_ids.iter().cloned())
                     .collect();
                 cats.sort();
                 cats.dedup();
-                WorldModelV1Params::from_category_ids(&cats, seed)
+                WorldModelV1Params::from_category_ids(&cats, click_seed)
             })),
         };
 
-        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut rng = ChaCha8Rng::seed_from_u64(click_seed);
         rng.set_stream(CLICK_RNG_STREAM);
 
         Ok(Self {
-            profiles,
-            user_index,
+            preference_model,
             max_click_probability,
             weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
             current_weekday: Weekday::from_sim_day(1),
             world_model,
             v1_params: resolved_v1_params,
-            click_seed: seed,
+            click_seed,
             rng,
         })
     }
@@ -642,6 +624,15 @@ impl UserActivityOracle {
         Ok(self)
     }
 
+    /// Configure the daily preference-distribution perturbation parameters.
+    pub fn with_preference_drift(
+        mut self,
+        drift_config: PreferenceDriftConfig,
+    ) -> Result<Self, Error> {
+        self.preference_model = self.preference_model.with_drift_config(drift_config)?;
+        Ok(self)
+    }
+
     /// Generate visitor preferred categories from `user_ids` and `category_ids` and build a
     /// [`UserActivityOracle`] under [`WorldModel::V0`].
     pub fn from_ids(
@@ -651,13 +642,25 @@ impl UserActivityOracle {
         click_seed: u64,
         max_click_probability: f64,
     ) -> Result<Self, Error> {
-        let profiles = generate_user_preferences(user_ids, category_ids, preference_seed)?;
-        Self::with_max_click_probability(profiles, click_seed, max_click_probability)
+        let preference_model = UserPreferenceModel::from_ids(
+            user_ids,
+            category_ids,
+            preference_seed,
+            WorldModel::V0.default_preference_drift(),
+        )?;
+        Self::with_preference_model(
+            preference_model,
+            click_seed,
+            max_click_probability,
+            WorldModel::V0,
+            None,
+        )
     }
 
     /// Build a [`UserActivityOracle`] directly from a [`Marketplace`] using the requested
-    /// [`WorldModel`]. When [`WorldModel::V1`] is selected, hierarchical shift and noise tables
-    /// are seeded from `preference_seed` across all retail groups, categories, and advertisers.
+    /// [`WorldModel`]. When [`WorldModel::V1`] or [`WorldModel::V2`] is selected, hierarchical
+    /// shift and noise tables are seeded from `preference_seed` across all retail groups,
+    /// categories, and advertisers. Daily preference drift is enabled only for [`WorldModel::V2`].
     pub fn from_marketplace(
         marketplace: &Marketplace,
         preference_seed: u64,
@@ -671,16 +674,21 @@ impl UserActivityOracle {
             .iter()
             .map(|c| c.id.clone())
             .collect();
-        let profiles = generate_user_preferences(&user_ids, &category_ids, preference_seed)?;
+        let preference_model = UserPreferenceModel::from_ids(
+            &user_ids,
+            &category_ids,
+            preference_seed,
+            world_model.default_preference_drift(),
+        )?;
         let v1_params = match world_model {
             WorldModel::V0 => None,
-            WorldModel::V1 => Some(WorldModelV1Params::from_marketplace(
+            WorldModel::V1 | WorldModel::V2 => Some(WorldModelV1Params::from_marketplace(
                 marketplace,
                 preference_seed,
             )),
         };
-        Self::with_world_model(
-            profiles,
+        Self::with_preference_model(
+            preference_model,
             click_seed,
             max_click_probability,
             world_model,
@@ -688,10 +696,13 @@ impl UserActivityOracle {
         )
     }
 
-    /// Update the oracle's active simulation day (1-based), setting its [`Weekday`] context.
+    /// Update the oracle's active simulation day (1-based), setting its [`Weekday`] context and
+    /// advancing [`UserPreferenceModel`] (perturbing preferences with 50% daily probability under
+    /// [`WorldModel::V2`]; static under [`WorldModel::V0`] and [`WorldModel::V1`]).
     #[inline]
     pub fn set_day(&mut self, day: usize) {
         self.current_weekday = Weekday::from_sim_day(day);
+        self.preference_model.set_day(day);
     }
 
     /// Explicitly set the oracle's active [`Weekday`] context.
@@ -733,6 +744,11 @@ impl UserActivityOracle {
         self.world_model
     }
 
+    /// Borrow the underlying time-varying [`UserPreferenceModel`].
+    pub fn preference_model(&self) -> &UserPreferenceModel {
+        &self.preference_model
+    }
+
     /// Inspect the `world-model-v1` shift and noise breakdown for `(category_id, advertiser_id)`,
     /// or `None` when running under [`WorldModel::V0`].
     pub fn combo_noise_profile(
@@ -745,18 +761,14 @@ impl UserActivityOracle {
             .map(|params| params.combo_profile(category_id, advertiser_id))
     }
 
-    /// All visitor preference profiles managed by this oracle.
+    /// All visitor preference profiles currently active in this oracle.
     pub fn preferences(&self) -> &[UserPreferenceProfile] {
-        &self.profiles
+        self.preference_model.profiles()
     }
 
-    /// Preferred category IDs for `user_id`.
+    /// Preferred category IDs for `user_id` on the oracle's active day.
     pub fn preferred_categories(&self, user_id: &str) -> Result<&[String], Error> {
-        let &idx = self
-            .user_index
-            .get(user_id)
-            .ok_or_else(|| invalid(format!("unknown user ID {user_id}")))?;
-        Ok(&self.profiles[idx].preferred_category_ids)
+        self.preference_model.preferred_categories(user_id)
     }
 
     /// Configured base click probability for ads in a user's preferred category.
@@ -778,9 +790,9 @@ impl UserActivityOracle {
         category_id: &str,
         advertiser_id: &str,
     ) -> Result<f64, Error> {
-        let &idx = self
-            .user_index
-            .get(user_id)
+        let idx = self
+            .preference_model
+            .user_index(user_id)
             .ok_or_else(|| invalid(format!("unknown user ID {user_id}")))?;
         Ok(self.median_click_probability_for_index(idx, category_id, advertiser_id))
     }
@@ -799,9 +811,9 @@ impl UserActivityOracle {
         category_id: &str,
         advertiser_id: &str,
     ) -> Result<bool, Error> {
-        let &idx = self
-            .user_index
-            .get(user_id)
+        let idx = self
+            .preference_model
+            .user_index(user_id)
             .ok_or_else(|| invalid(format!("unknown user ID {user_id}")))?;
         Ok(self.evaluate_click_for_index(idx, category_id, advertiser_id))
     }
@@ -809,33 +821,30 @@ impl UserActivityOracle {
     /// Sample whether `user_id` clicks catalog `item` via [`score_preference`] (under `V0`) or
     /// the active world model.
     pub fn evaluate_item_click(&mut self, user_id: &str, item: &Item) -> Result<bool, Error> {
-        let &idx = self
-            .user_index
-            .get(user_id)
+        let idx = self
+            .preference_model
+            .user_index(user_id)
             .ok_or_else(|| invalid(format!("unknown user ID {user_id}")))?;
         match self.world_model {
             WorldModel::V0 => {
-                let score = score_preference(&self.profiles[idx], item);
+                let score = self.preference_model.score_item_for_index(idx, item);
                 let prob = self.max_click_probability * score * self.current_ctr_multiplier();
                 Ok(self.rng.random_bool(prob))
             }
-            WorldModel::V1 => Ok(self.evaluate_click_for_index(idx, &item.category_id, "")),
+            WorldModel::V1 | WorldModel::V2 => Ok(self.evaluate_click_for_index(idx, &item.category_id, "")),
         }
     }
 
     pub(crate) fn user_count(&self) -> usize {
-        self.profiles.len()
+        self.preference_model.user_count()
     }
 
     pub(crate) fn user_id(&self, idx: usize) -> &str {
-        self.profiles[idx].user_id.as_str()
+        self.preference_model.user_id(idx)
     }
 
     fn is_preferred(&self, idx: usize, category_id: &str) -> bool {
-        self.profiles[idx]
-            .preferred_category_ids
-            .iter()
-            .any(|preferred| preferred == category_id)
+        self.preference_model.is_preferred(idx, category_id)
     }
 
     fn v1_base_probability(&self, preferred: bool) -> f64 {
@@ -869,7 +878,7 @@ impl UserActivityOracle {
                     0.0
                 }
             }
-            WorldModel::V1 => {
+            WorldModel::V1 | WorldModel::V2 => {
                 let base_p = self.v1_base_probability(preferred);
                 if base_p <= 0.0 {
                     return 0.0;
@@ -900,9 +909,9 @@ impl UserActivityOracle {
         category_id: &str,
         advertiser_id: &str,
     ) -> Result<f64, Error> {
-        let &idx = self
-            .user_index
-            .get(user_id)
+        let idx = self
+            .preference_model
+            .user_index(user_id)
             .ok_or_else(|| invalid(format!("unknown user ID {user_id}")))?;
         Ok(self.draw_impression_probability(idx, category_id, advertiser_id))
     }
@@ -938,7 +947,7 @@ impl UserActivityOracle {
                     0.0
                 }
             }
-            WorldModel::V1 => {
+            WorldModel::V1 | WorldModel::V2 => {
                 let base_p = self.v1_base_probability(preferred);
                 if base_p <= 0.0 {
                     return 0.0;
@@ -982,7 +991,7 @@ impl UserActivityOracle {
                     0.0
                 }
             }
-            WorldModel::V1 => {
+            WorldModel::V1 | WorldModel::V2 => {
                 let base_p = self.v1_base_probability(preferred);
                 if base_p <= 0.0 {
                     return 0.0;
@@ -1045,7 +1054,7 @@ impl UserActivityOracle {
                 rng.set_word_pos(word_pos);
                 rng.random_bool(prob)
             }
-            WorldModel::V1 => {
+            WorldModel::V1 | WorldModel::V2 => {
                 rng.set_word_pos(word_pos);
                 self.evaluate_click_with_rng(idx, category_id, advertiser_id, rng)
             }
@@ -1071,8 +1080,9 @@ mod tests {
     use crate::marketplace::{Item, generate_marketplace};
     use crate::timestamp::Weekday;
     use crate::user_activity_oracle::{
-        CLICK_RNG_STREAM, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL, INTEREST_COUNT,
-        MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
+        CLICK_RNG_STREAM, DEFAULT_DAILY_PERTURBATION_PROBABILITY, DEFAULT_WEEKEND_CTR_DROP_RATE,
+        DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY, PREFERENCE_DRIFT_RNG_STREAM,
+        PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
         V1_NON_PREFERRED_BASE_CTR, WORLD_MODEL_RNG_STREAM, WorldModel, generate_user_preferences,
         score_preference, user_activity_oracle_spec,
     };
@@ -1088,12 +1098,21 @@ mod tests {
             ("V1", WorldModel::V1),
             ("world-model-v1", WorldModel::V1),
             ("world-model v1", WorldModel::V1),
+            ("v2", WorldModel::V2),
+            ("V2", WorldModel::V2),
+            ("world-model-v2", WorldModel::V2),
+            ("world-model v2", WorldModel::V2),
+            ("drift", WorldModel::V2),
         ] {
             assert_eq!(WorldModel::from_str(raw).unwrap(), expected);
         }
         assert!(WorldModel::from_str("v99").is_err());
         assert_eq!(WorldModel::V0.to_string(), "world-model-v0");
         assert_eq!(WorldModel::V1.to_string(), "world-model-v1");
+        assert_eq!(WorldModel::V2.to_string(), "world-model-v2");
+        assert!(!WorldModel::V0.has_preference_drift());
+        assert!(!WorldModel::V1.has_preference_drift());
+        assert!(WorldModel::V2.has_preference_drift());
         assert_eq!(WorldModel::default(), DEFAULT_WORLD_MODEL);
 
         for wm in WorldModel::all() {
@@ -1104,6 +1123,10 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<WorldModel>("\"v1\"").unwrap(),
             WorldModel::V1
+        );
+        assert_eq!(
+            serde_json::from_str::<WorldModel>("\"v2\"").unwrap(),
+            WorldModel::V2
         );
     }
 
@@ -1434,23 +1457,123 @@ mod tests {
     }
 
     #[test]
+    fn preference_drift_applies_only_to_world_model_v2() {
+        let mp = generate_marketplace(42);
+        let mut oracle_v0 = UserActivityOracle::from_marketplace(
+            &mp,
+            42,
+            42,
+            MAX_CLICK_PROBABILITY,
+            WorldModel::V0,
+        )
+        .unwrap();
+        let mut oracle_v1 = UserActivityOracle::from_marketplace(
+            &mp,
+            42,
+            42,
+            MAX_CLICK_PROBABILITY,
+            WorldModel::V1,
+        )
+        .unwrap();
+        let mut oracle_v2 = UserActivityOracle::from_marketplace(
+            &mp,
+            42,
+            42,
+            MAX_CLICK_PROBABILITY,
+            WorldModel::V2,
+        )
+        .unwrap();
+
+        assert_eq!(
+            oracle_v0.preference_model().drift_config(),
+            crate::user_preferences::PreferenceDriftConfig::static_preferences()
+        );
+        assert_eq!(
+            oracle_v1.preference_model().drift_config(),
+            crate::user_preferences::PreferenceDriftConfig::static_preferences()
+        );
+        assert_eq!(
+            oracle_v2.preference_model().drift_config(),
+            crate::user_preferences::PreferenceDriftConfig::default_drift()
+        );
+        assert_eq!(
+            oracle_v2
+                .preference_model()
+                .drift_config()
+                .daily_perturbation_probability,
+            DEFAULT_DAILY_PERTURBATION_PROBABILITY
+        );
+
+        let initial_v0 = oracle_v0.preference_model().profiles().to_vec();
+        let initial_v1 = oracle_v1.preference_model().profiles().to_vec();
+        let initial_v2 = oracle_v2.preference_model().profiles().to_vec();
+        assert_eq!(initial_v0, initial_v1);
+        assert_eq!(initial_v1, initial_v2);
+
+        // V2 shares V1's hierarchical logit parameters (same combo noise profiles).
+        assert_eq!(
+            oracle_v1.combo_noise_profile("category-001", "advertiser-01"),
+            oracle_v2.combo_noise_profile("category-001", "advertiser-01")
+        );
+
+        let mut v2_perturbed_days = 0usize;
+        for day in 1..=30 {
+            oracle_v0.set_day(day);
+            oracle_v1.set_day(day);
+            oracle_v2.set_day(day);
+            assert!(
+                !oracle_v0.preference_model().last_perturbation().perturbed,
+                "V0 must not perturb preferences on day {day}"
+            );
+            assert!(
+                !oracle_v1.preference_model().last_perturbation().perturbed,
+                "V1 must not perturb preferences on day {day}"
+            );
+            assert_eq!(oracle_v0.preference_model().profiles(), initial_v0.as_slice());
+            assert_eq!(oracle_v1.preference_model().profiles(), initial_v1.as_slice());
+            if oracle_v2.preference_model().last_perturbation().perturbed {
+                v2_perturbed_days += 1;
+            }
+        }
+
+        assert!(
+            v2_perturbed_days > 0 && v2_perturbed_days < 29,
+            "expected V2 to perturb roughly half of days 2..=30, got {v2_perturbed_days}"
+        );
+        assert_ne!(
+            oracle_v2.preference_model().profiles(),
+            initial_v2.as_slice(),
+            "V2 preferences must drift away from day-1 baseline by day 30"
+        );
+    }
+
+    #[test]
     fn spec_reports_user_activity_oracle_constants_and_world_models() {
         let spec = user_activity_oracle_spec();
         assert_eq!(spec.crate_name, "world-generator");
         assert_eq!(spec.module_name, "user_activity_oracle");
         assert_eq!(spec.default_world_model, DEFAULT_WORLD_MODEL);
-        assert_eq!(spec.supported_world_models.len(), 2);
+        assert_eq!(spec.supported_world_models.len(), 3);
         assert_eq!(spec.supported_world_models[0].id, "world-model-v0");
         assert_eq!(spec.supported_world_models[1].id, "world-model-v1");
+        assert_eq!(spec.supported_world_models[2].id, "world-model-v2");
         assert_eq!(spec.interest_count, INTEREST_COUNT);
         assert_eq!(spec.click_rng_stream, CLICK_RNG_STREAM);
         assert_eq!(spec.preference_rng_stream, PREFERENCE_RNG_STREAM);
+        assert_eq!(
+            spec.preference_drift_rng_stream,
+            PREFERENCE_DRIFT_RNG_STREAM
+        );
         assert_eq!(spec.world_model_rng_stream, WORLD_MODEL_RNG_STREAM);
         assert_eq!(spec.max_click_probability, MAX_CLICK_PROBABILITY);
         assert_eq!(spec.v1_non_preferred_base_ctr, V1_NON_PREFERRED_BASE_CTR);
         assert_eq!(
             spec.default_weekend_ctr_drop_rate,
             DEFAULT_WEEKEND_CTR_DROP_RATE
+        );
+        assert_eq!(
+            spec.default_daily_perturbation_probability,
+            DEFAULT_DAILY_PERTURBATION_PROBABILITY
         );
     }
 }

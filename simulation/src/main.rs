@@ -60,7 +60,7 @@ struct Args {
     /// Maximum number of distinct funded campaigns returned per ad-server request.
     #[arg(long, default_value_t = DEFAULT_SLATE_SIZE)]
     slate_size: usize,
-    /// Click-oracle world model (`world-model-v0`/`v0` or `world-model-v1`/`v1`).
+    /// Click-oracle world model (`world-model-v0`/`v0`, `world-model-v1`/`v1`, or `world-model-v2`/`v2`).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
     /// Fractional visit-rate drop on weekends (Saturday/Sunday) in [0.0, 1.0) (default 0.25 = 25% lower).

@@ -142,7 +142,7 @@ pub struct AgentConfig {
     /// Maximum distinct funded campaigns served per ad-server request (default: `1`).
     #[serde(default = "default_slate_size")]
     pub slate_size: usize,
-    /// Click-oracle world model (`world-model-v0` or `world-model-v1`).
+    /// Click-oracle world model (`world-model-v0`, `world-model-v1`, or `world-model-v2`).
     #[serde(default)]
     pub world_model: WorldModel,
     /// Fractional visit-rate drop on weekends (Saturday/Sunday) in `[0.0, 1.0)` (default: `0.25`).
