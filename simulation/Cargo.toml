@@ -13,8 +13,8 @@ name = "visit-generator"
 path = "src/bin/visit_generator.rs"
 
 [dependencies]
-ad-server = { path = "../ad-server" }
-ads-ml = { path = "../ml" }
+ad-server = { path = "../ads-marketplace/ad-server" }
+ads-ml = { path = "../ads-marketplace/ml" }
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

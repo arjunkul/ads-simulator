@@ -354,7 +354,7 @@ pub fn build_catalog() -> SimulatorCatalog {
             name: "Ad-Server & Campaign Budget Pool".into(),
             crate_name: "ad-server".into(),
             stage: "Ad Serving & Simulation".into(),
-            source_files: vec!["ad-server/src/lib.rs".into()],
+            source_files: vec!["ads-marketplace/ad-server/src/lib.rs".into()],
             summary: "Standalone ad-server module accepting user_id via serve_ads(user_id) to return a slate of ads from distinct funded campaigns with randomized $1,000-$10,000 budgets and O(1) retirement.".into(),
             parameters: vec![
                 param("campaigns_per_advertiser", "Campaigns / Advertiser", srv.campaigns_per_advertiser, "campaigns"),
@@ -396,13 +396,13 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "ad-server".into(),
             stage: "Ad Serving & Simulation".into(),
             source_files: vec![
-                "ad-server/src/retrieval.rs".into(),
-                "ad-server/src/bidding.rs".into(),
-                "ad-server/src/ranker.rs".into(),
-                "ad-server/src/strategy.rs".into(),
-                "ml/src/lib.rs".into(),
-                "ml/src/model.rs".into(),
-                "ml/src/xgboost.rs".into(),
+                "ads-marketplace/ad-server/src/retrieval.rs".into(),
+                "ads-marketplace/ad-server/src/bidding.rs".into(),
+                "ads-marketplace/ad-server/src/ranker.rs".into(),
+                "ads-marketplace/ad-server/src/strategy.rs".into(),
+                "ads-marketplace/ml/src/lib.rs".into(),
+                "ads-marketplace/ml/src/model.rs".into(),
+                "ads-marketplace/ml/src/xgboost.rs".into(),
             ],
             summary: "Explicit 5-axis ad-serving strategy pipeline combining Candidate Retrieval (Retrieve-V0), Budget Pacing (P0/P1/P2/pacing-1), Auction Bidding (bidding-basebid/bidding-autobid-v0), Candidate Scoring (S0–S3 + Score-R1 PyTorch LR + Score-XGB XGBoost GBDT), and Slate Ranking (R1/R2/R3) on every simulation run.".into(),
             parameters: vec![
@@ -464,8 +464,8 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "simulation-analyzer".into(),
             stage: "Analysis & Visualization".into(),
             source_files: vec![
-                "simulation-analyzer/src/lib.rs".into(),
-                "simulation-analyzer/src/main.rs".into(),
+                "simulation/simulation-analyzer/src/lib.rs".into(),
+                "simulation/simulation-analyzer/src/main.rs".into(),
             ],
             summary: "Auto-analyzes any 30-day simulation report for budget depletion milestones, average & daily CTR, eCPM, campaign Gini concentration, category/advertiser rollups, and diagnostic findings.".into(),
             parameters: vec![
@@ -519,10 +519,10 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "ads-simulator-dashboard".into(),
             stage: "Analysis & Visualization".into(),
             source_files: vec![
-                "dashboard/src/catalog.rs".into(),
-                "dashboard/src/server.rs".into(),
-                "dashboard/src/export.rs".into(),
-                "dashboard/src/main.rs".into(),
+                "simulation/dashboard/src/catalog.rs".into(),
+                "simulation/dashboard/src/server.rs".into(),
+                "simulation/dashboard/src/export.rs".into(),
+                "simulation/dashboard/src/main.rs".into(),
             ],
             summary: "Serves a zero-build interactive web dashboard and pure-Rust HTTP/1.1 API featuring the Component Interaction Flowchart, all 12 pieces, live Ad-Server R1 sampler, auto-analyzer panel, and offline static export.".into(),
             parameters: vec![
@@ -719,7 +719,11 @@ mod tests {
         assert!(catalog.pipeline_edges.len() >= 10);
         assert!(catalog.summary_counts.gaps_and_simplifications >= 3);
 
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let ids: HashSet<_> = catalog.pieces.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids.len(), 12);
 

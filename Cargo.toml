@@ -1,12 +1,12 @@
 [workspace]
 members = [
     "world-generator",
-    "ml",
-    "ad-server",
+    "ads-marketplace/ml",
+    "ads-marketplace/ad-server",
     "simulation",
-    "simulation-analyzer",
+    "simulation/simulation-analyzer",
     "sim-agent",
-    "dashboard",
+    "simulation/dashboard",
 ]
 resolver = "3"
 

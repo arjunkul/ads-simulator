@@ -109,12 +109,12 @@ export const tests = [
       assert.ok(/\[workspace\]/.test(rootToml), "Root Cargo.toml must declare [workspace]");
       for (const member of [
         "world-generator",
-        "ml",
-        "ad-server",
+        "ads-marketplace/ml",
+        "ads-marketplace/ad-server",
         "simulation",
-        "simulation-analyzer",
+        "simulation/simulation-analyzer",
         "sim-agent",
-        "dashboard",
+        "simulation/dashboard",
       ]) {
         assert.ok(
           new RegExp(`["']${member}["']`).test(rootToml),
@@ -129,9 +129,9 @@ export const tests = [
         "Nested simulation/Cargo.lock must be removed after workspace unification",
       );
       assert.strictEqual(
-        fs.existsSync(path.join(ctx.repoRoot, "ml", "Cargo.lock")),
+        fs.existsSync(path.join(ctx.repoRoot, "ads-marketplace", "ml", "Cargo.lock")),
         false,
-        "Nested ml/Cargo.lock must be removed after workspace unification",
+        "Nested ads-marketplace/ml/Cargo.lock must be removed after workspace unification",
       );
       assert.strictEqual(
         fs.existsSync(path.join(ctx.repoRoot, "simulation", ".gitignore")),
