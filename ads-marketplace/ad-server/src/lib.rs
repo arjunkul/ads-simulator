@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(spec.default_slate_size, 1);
         assert_eq!(spec.supported_retrievers.len(), 1);
         assert_eq!(spec.supported_rankers.len(), 3);
-        assert_eq!(spec.supported_scorers.len(), 6);
+        assert_eq!(spec.supported_scorers.len(), 7);
         assert_eq!(spec.supported_pacers.len(), 4);
         assert_eq!(spec.supported_bidders.len(), 2);
         let json = serde_json::to_string(&spec).unwrap();

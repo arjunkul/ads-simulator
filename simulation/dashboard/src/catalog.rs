@@ -401,11 +401,12 @@ pub fn build_catalog() -> SimulatorCatalog {
                 "ads-marketplace/ad-server/src/ranker.rs".into(),
                 "ads-marketplace/ad-server/src/strategy.rs".into(),
                 "ads-marketplace/ml/src/lib.rs".into(),
+                "ads-marketplace/ml/src/balanced.rs".into(),
                 "ads-marketplace/ml/src/lbfgs.rs".into(),
                 "ads-marketplace/ml/src/model.rs".into(),
                 "ads-marketplace/ml/src/xgboost.rs".into(),
             ],
-            summary: "Explicit 5-axis ad-serving strategy pipeline combining Candidate Retrieval (Retrieve-V0), Budget Pacing (P0/P1/P2/pacing-1), Auction Bidding (bidding-basebid/bidding-autobid-v0), Candidate Scoring (S0–S3 + Score-R1 Parallel L-BFGS LR + Score-XGB XGBoost GBDT), and Slate Ranking (R1/R2/R3) on every simulation run.".into(),
+            summary: "Explicit 5-axis ad-serving strategy pipeline combining Candidate Retrieval (Retrieve-V0), Budget Pacing (P0/P1/P2/pacing-1), Auction Bidding (bidding-basebid/bidding-autobid-v0), Candidate Scoring (S0–S3 + Score-R1 Parallel L-BFGS LR + Score-XGB XGBoost GBDT + Score-Balanced 50/50 Subsampled L-BFGS), and Slate Ranking (R1/R2/R3) on every simulation run.".into(),
             parameters: vec![
                 param("default_retrieval", "Default Retrieval Strategy", srv.default_retrieval.as_str(), "strategy"),
                 param("default_ranker", "Default Ranking Strategy", srv.default_ranker.as_str(), "strategy"),
@@ -422,12 +423,12 @@ pub fn build_catalog() -> SimulatorCatalog {
             features: vec![
                 feat("Explicit 5-Axis Strategy Manifest", "Every run resolves and records concrete Retrieval, Ranking, Scoring, Pacing, and Bidding strategies across reports, analysis, SVGs, and dashboards."),
                 feat("Active-Budget Retrieval (Retrieve-V0, Top-20)", "ActiveBudgetRetriever sparse-set index uniformly samples up to 20 funded campaigns per request in O(20) with O(1) swap-remove retirement."),
-                feat("Pluggable Candidate Scoring (S0–S3 + Score-R1 + Score-XGB)", "Supports Uniform (S0), Online UCB1 CTR (S1), Empirical CTR (S2), Empirical eCPM (S3), daily native multi-threaded Rust L-BFGS logistic regression CTR (Score-R1), and daily XGBoost GBDT CTR (Score-XGB) via ads-ml."),
+                feat("Pluggable Candidate Scoring (S0–S3 + Score-R1 + Score-XGB + Score-Balanced)", "Supports Uniform (S0), Online UCB1 CTR (S1), Empirical CTR (S2), Empirical eCPM (S3), daily parallel Rust L-BFGS CTR (Score-R1), daily XGBoost GBDT CTR (Score-XGB), and daily 50-50 balanced negative-subsampling L-BFGS CTR (Score-Balanced) via ads-ml."),
                 feat("Budget Pacing Engines (P0–P2 + pacing-1)", "Supports Unpaced ASAP (P0), Even Daily Cap (P1), Smooth Probabilistic (P2), and 24-hour PST linear intraday budget schedule (pacing-1)."),
                 feat("Auction Bidding & Slate Ranking (B0–B1 × R1–R3)", "Supports Base Bid (bidding-basebid) and eCPM Auto-Bid (bidding-autobid-v0) combined with Random (R1), Bandit ε-greedy (R2), and Greedy Top-K (R3)."),
             ],
             gaps_and_simplifications: vec![
-                "Retrieve-V0 uniformly samples up to 20 funded campaigns without ANN/inverted-index pre-filtering; Score-XGB requires Python XGBoost runtime for daily cold retraining (Score-R1 runs natively in parallel Rust).".into(),
+                "Retrieve-V0 uniformly samples up to 20 funded campaigns without ANN/inverted-index pre-filtering; Score-XGB requires Python XGBoost runtime for daily cold retraining (Score-R1 and Score-Balanced run natively in parallel Rust).".into(),
             ],
         },
         SimulatorPiece {
@@ -440,7 +441,7 @@ pub fn build_catalog() -> SimulatorCatalog {
                 "simulation/src/lib.rs".into(),
                 "simulation/src/main.rs".into(),
             ],
-            summary: "Orchestrates world-generator (VisitGenerator + UserActivityOracle) and AdServer across 30 days, drives optional daily Score-R1 / Score-XGB ML training and JSONL logging, and assembles balanced Schema v1 reports.".into(),
+            summary: "Orchestrates world-generator (VisitGenerator + UserActivityOracle) and AdServer across 30 days, drives optional daily Score-R1 / Score-Balanced / Score-XGB ML training and JSONL logging, and assembles balanced Schema v1 reports.".into(),
             parameters: vec![
                 param("days", "Simulation Horizon", sim.days, "days"),
                 param("default_ranker", "Default Ranker", sim.default_ranker.as_str(), "strategy"),
@@ -452,7 +453,7 @@ pub fn build_catalog() -> SimulatorCatalog {
             features: vec![
                 feat("Isolated 4-Stream RNG Architecture", "Stream 0 (AdServer/Ranker), Stream 1 (VisitGenerator arrivals), Stream 2 (UserActivityOracle clicks), and Stream 3 (user preferences) remain strictly independent."),
                 feat("Click-Only CPC Ledger Aggregation", "Aggregates VisitGenerator/UserActivityOracle delivery and click outcomes and AdServer campaign ledgers into balanced 30-day Schema v1 reports."),
-                feat("Daily ML CTR Training & JSONL Logging", "Optionally persists daily impression-click logs and runs end-of-day native parallel Rust L-BFGS (Score-R1) or XGBoost (Score-XGB) CTR training via ads-ml."),
+                feat("Daily ML CTR Training & JSONL Logging", "Optionally persists daily impression-click logs and runs end-of-day native parallel Rust L-BFGS (Score-R1), 50-50 subsampled L-BFGS (Score-Balanced), or XGBoost (Score-XGB) CTR training via ads-ml."),
                 feat("Dual Borrowed & Owned Report Types", "Exports zero-copy Report and serde-deserializable OwnedReport with ad_requests, ranker, and balanced multi-level ledgers."),
             ],
             gaps_and_simplifications: vec![

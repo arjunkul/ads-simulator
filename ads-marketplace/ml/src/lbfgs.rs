@@ -121,9 +121,26 @@ impl ParallelLbfgsTrainer {
         model_out: Option<&Path>,
         config: TrainingConfig,
     ) -> io::Result<LogisticRegressionModel> {
+        self.train_sufficient_stats_with_options(
+            payload,
+            model_out,
+            config,
+            PARALLEL_LBFGS_TRAINER_NAME,
+            0.0,
+        )
+    }
+
+    pub(crate) fn train_sufficient_stats_with_options(
+        &mut self,
+        payload: &SufficientStatsPayload<'_>,
+        model_out: Option<&Path>,
+        config: TrainingConfig,
+        trainer_name: &str,
+        intercept_shift: f64,
+    ) -> io::Result<LogisticRegressionModel> {
         config.validate()?;
         let dataset = build_dataset_from_payload(payload)?;
-        self.train_dataset(dataset, model_out, config)
+        self.train_dataset(dataset, model_out, config, trainer_name, intercept_shift)
     }
 
     /// Cold-train a fresh [`LogisticRegressionModel`] on specific logged days in `store`.
@@ -139,7 +156,7 @@ impl ParallelLbfgsTrainer {
         if day_list.is_empty() {
             let model = LogisticRegressionModel::untrained();
             if let Some(path) = model_out {
-                write_empty_artifact(path)?;
+                write_empty_artifact(path, PARALLEL_LBFGS_TRAINER_NAME)?;
             }
             return Ok(model);
         }
@@ -148,7 +165,7 @@ impl ParallelLbfgsTrainer {
             records.extend(store.read_day(day)?);
         }
         let dataset = build_dataset_from_records(records.iter());
-        self.train_dataset(dataset, model_out, config)
+        self.train_dataset(dataset, model_out, config, PARALLEL_LBFGS_TRAINER_NAME, 0.0)
     }
 
     /// Cold-train a fresh [`LogisticRegressionModel`] on all logged days `1..=through_day`.
@@ -163,7 +180,7 @@ impl ParallelLbfgsTrainer {
         if through_day == 0 {
             let model = LogisticRegressionModel::untrained();
             if let Some(path) = model_out {
-                write_empty_artifact(path)?;
+                write_empty_artifact(path, PARALLEL_LBFGS_TRAINER_NAME)?;
             }
             return Ok(model);
         }
@@ -178,7 +195,7 @@ impl ParallelLbfgsTrainer {
     ) -> io::Result<LogisticRegressionModel> {
         config.validate()?;
         let dataset = build_dataset_from_records(records);
-        self.train_dataset(dataset, None, config)
+        self.train_dataset(dataset, None, config, PARALLEL_LBFGS_TRAINER_NAME, 0.0)
     }
 
     fn train_dataset(
@@ -186,11 +203,13 @@ impl ParallelLbfgsTrainer {
         dataset: PreparedDataset,
         model_out: Option<&Path>,
         config: TrainingConfig,
+        trainer_name: &str,
+        intercept_shift: f64,
     ) -> io::Result<LogisticRegressionModel> {
         if dataset.total_impressions == 0 {
             let model = LogisticRegressionModel::untrained();
             if let Some(path) = model_out {
-                write_empty_artifact(path)?;
+                write_empty_artifact(path, trainer_name)?;
             }
             return Ok(model);
         }
@@ -227,7 +246,7 @@ impl ParallelLbfgsTrainer {
             mean_log_loss: data_loss / (dataset.total_impressions as f64),
         };
 
-        let intercept = weights[0];
+        let intercept = weights[0] + intercept_shift;
         let same_category_weight = weights[1];
         let user_weights = weights[dataset.off_u..dataset.off_c].to_vec();
         let ad_cat_weights = weights[dataset.off_c..dataset.off_a].to_vec();
@@ -238,6 +257,7 @@ impl ParallelLbfgsTrainer {
         if let Some(path) = model_out {
             let artifact = build_model_artifact(
                 &dataset,
+                trainer_name,
                 intercept,
                 same_category_weight,
                 &user_weights,
@@ -282,7 +302,7 @@ impl ParallelLbfgsTrainer {
             .collect();
 
         Ok(LogisticRegressionModel::from_parts(
-            PARALLEL_LBFGS_TRAINER_NAME.to_owned(),
+            trainer_name.to_owned(),
             None,
             intercept,
             same_category_weight,
@@ -527,7 +547,9 @@ impl ParallelLbfgsTrainer {
             let loss_change = (prev_f - f_val).abs();
             let loss_scale = prev_f.abs().max(f_val.abs()).max(1.0);
             if loss_change <= config.relative_loss_tolerance
-                || (loss_change <= 1e-13 * loss_scale && grad_inf <= 1e-2)
+                || (iter >= 2
+                    && loss_change <= 0.1 * config.relative_loss_tolerance * loss_scale
+                    && grad_inf <= 1e-2)
                 || s_inf <= 1e-12
             {
                 converged = true;
@@ -1113,6 +1135,7 @@ fn intern(map: &mut HashMap<String, usize>, vocab: &mut Vec<String>, key: &str) 
 #[allow(clippy::too_many_arguments)]
 fn build_model_artifact(
     dataset: &PreparedDataset,
+    trainer_name: &str,
     intercept: f64,
     same_category_weight: f64,
     user_weights: &[f64],
@@ -1161,7 +1184,7 @@ fn build_model_artifact(
 
     ModelArtifact {
         schema_version: MODEL_SCHEMA_VERSION,
-        trainer: PARALLEL_LBFGS_TRAINER_NAME.to_owned(),
+        trainer: trainer_name.to_owned(),
         torch_version: None,
         intercept,
         same_category_weight,
@@ -1174,10 +1197,10 @@ fn build_model_artifact(
     }
 }
 
-fn write_empty_artifact(path: &Path) -> io::Result<()> {
+pub(crate) fn write_empty_artifact(path: &Path, trainer_name: &str) -> io::Result<()> {
     let artifact = ModelArtifact {
         schema_version: MODEL_SCHEMA_VERSION,
-        trainer: PARALLEL_LBFGS_TRAINER_NAME.to_owned(),
+        trainer: trainer_name.to_owned(),
         torch_version: None,
         intercept: 0.0,
         same_category_weight: 0.0,

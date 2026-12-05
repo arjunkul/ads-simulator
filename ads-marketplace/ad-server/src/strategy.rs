@@ -53,6 +53,21 @@ pub enum ScoringStrategy {
         alias = "gbdt"
     )]
     ScoreXgb,
+    /// Score-Balanced (`S6`): Daily cold-trained 50-50 balanced negative-subsampling L-BFGS CTR model (`ads-ml`).
+    #[serde(
+        rename = "Score-Balanced",
+        alias = "score-balanced",
+        alias = "S6",
+        alias = "s6",
+        alias = "Score-R1-Balanced",
+        alias = "score-r1-balanced",
+        alias = "Score-Subsampled",
+        alias = "score-subsampled",
+        alias = "balanced",
+        alias = "subsampled",
+        alias = "downsampled"
+    )]
+    ScoreBalanced,
 }
 
 impl ScoringStrategy {
@@ -65,16 +80,20 @@ impl ScoringStrategy {
             ScoringStrategy::S3,
             ScoringStrategy::ScoreR1,
             ScoringStrategy::ScoreXgb,
+            ScoringStrategy::ScoreBalanced,
         ]
     }
 
-    /// Returns `true` for offline-trained `ads-ml` CTR models (`Score-R1`, `Score-XGB`)
+    /// Returns `true` for offline-trained `ads-ml` CTR models (`Score-R1`, `Score-XGB`, `Score-Balanced`)
     /// evaluated via [`ads_ml::PreparedScorer`].
     pub const fn is_ml_model(self) -> bool {
-        matches!(self, ScoringStrategy::ScoreR1 | ScoringStrategy::ScoreXgb)
+        matches!(
+            self,
+            ScoringStrategy::ScoreR1 | ScoringStrategy::ScoreXgb | ScoringStrategy::ScoreBalanced
+        )
     }
 
-    /// Canonical short identifier (e.g. `"S0"`, `"S1"`, `"S2"`, `"S3"`, `"Score-R1"`, `"Score-XGB"`).
+    /// Canonical short identifier (e.g. `"S0"`, `"S1"`, `"S2"`, `"S3"`, `"Score-R1"`, `"Score-XGB"`, `"Score-Balanced"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             ScoringStrategy::S0 => "S0",
@@ -83,6 +102,7 @@ impl ScoringStrategy {
             ScoringStrategy::S3 => "S3",
             ScoringStrategy::ScoreR1 => "Score-R1",
             ScoringStrategy::ScoreXgb => "Score-XGB",
+            ScoringStrategy::ScoreBalanced => "Score-Balanced",
         }
     }
 
@@ -95,6 +115,7 @@ impl ScoringStrategy {
             ScoringStrategy::S3 => "Empirical eCPM",
             ScoringStrategy::ScoreR1 => "Parallel L-BFGS Logistic Regression CTR (ads-ml)",
             ScoringStrategy::ScoreXgb => "XGBoost GBDT CTR (ads-ml)",
+            ScoringStrategy::ScoreBalanced => "Balanced 50/50 Subsampled L-BFGS CTR (ads-ml)",
         }
     }
 
@@ -119,6 +140,9 @@ impl ScoringStrategy {
             ScoringStrategy::ScoreXgb => {
                 "Daily cold-trained XGBoost gradient-boosted decision tree pCTR model over leave-one-out Bayesian CTR & entity features (ads-ml)"
             }
+            ScoringStrategy::ScoreBalanced => {
+                "Daily cold-trained L2 logistic regression on a 50-50 balanced set (all positives + equal random subsample of negatives) with prior log-odds recalibration (ads-ml)"
+            }
         }
     }
 
@@ -131,6 +155,7 @@ impl ScoringStrategy {
             ScoringStrategy::S3 => "score(i) = (clicks_i / imp_i) * cpc_cents",
             ScoringStrategy::ScoreR1 => "pCTR(u, i) = sigmoid(w_0 + w_u + w_cat + w_adv + w_camp + w_{u,cat}) via parallel Rust L-BFGS",
             ScoringStrategy::ScoreXgb => "pCTR(u, i) = sigmoid(base_margin + sum_t tree_t(x(u, i))) via XGBoost GBDT",
+            ScoringStrategy::ScoreBalanced => "pCTR(u, i) = sigmoid(w_0_bal + ln(P/N) + w_u + w_cat + w_adv + w_camp + w_{u,cat}) via 50/50 subsampled L-BFGS",
         }
     }
 
@@ -149,7 +174,9 @@ impl ScoringStrategy {
             ScoringStrategy::S1 => emp_ctr + ucb_exploration_c * (ln_total_impressions / imp).sqrt(),
             ScoringStrategy::S2 => emp_ctr,
             ScoringStrategy::S3 => emp_ctr * (cpc_cents as f64),
-            ScoringStrategy::ScoreR1 | ScoringStrategy::ScoreXgb => emp_ctr,
+            ScoringStrategy::ScoreR1
+            | ScoringStrategy::ScoreXgb
+            | ScoringStrategy::ScoreBalanced => emp_ctr,
         }
     }
 }
@@ -173,8 +200,11 @@ impl FromStr for ScoringStrategy {
             "SCORE-XGB" | "SCORE_XGB" | "S5" | "XGBOOST" | "XGB" | "GBDT" => {
                 Ok(ScoringStrategy::ScoreXgb)
             }
+            "SCORE-BALANCED" | "SCORE_BALANCED" | "SCORE-R1-BALANCED" | "SCORE_R1_BALANCED"
+            | "SCORE-SUBSAMPLED" | "SCORE_SUBSAMPLED" | "S6" | "BALANCED" | "SUBSAMPLED"
+            | "DOWNSAMPLED" => Ok(ScoringStrategy::ScoreBalanced),
             other => Err(format!(
-                "unknown scoring strategy '{other}' (supported: S0/Score-Uniform, S1/ucb1_ctr, S2/emp_ctr, S3/ecpm, Score-R1/S4, Score-XGB/S5)"
+                "unknown scoring strategy '{other}' (supported: S0/Score-Uniform, S1/ucb1_ctr, S2/emp_ctr, S3/ecpm, Score-R1/S4, Score-XGB/S5, Score-Balanced/S6)"
             )),
         }
     }
@@ -616,6 +646,12 @@ mod tests {
             ("xgboost", ScoringStrategy::ScoreXgb),
             ("xgb", ScoringStrategy::ScoreXgb),
             ("gbdt", ScoringStrategy::ScoreXgb),
+            ("Score-Balanced", ScoringStrategy::ScoreBalanced),
+            ("S6", ScoringStrategy::ScoreBalanced),
+            ("Score-R1-Balanced", ScoringStrategy::ScoreBalanced),
+            ("balanced", ScoringStrategy::ScoreBalanced),
+            ("subsampled", ScoringStrategy::ScoreBalanced),
+            ("downsampled", ScoringStrategy::ScoreBalanced),
         ] {
             assert_eq!(ScoringStrategy::from_str(raw).unwrap(), expected);
             let json = serde_json::to_string(&expected).unwrap();
@@ -624,6 +660,7 @@ mod tests {
         }
         assert!(ScoringStrategy::ScoreR1.is_ml_model());
         assert!(ScoringStrategy::ScoreXgb.is_ml_model());
+        assert!(ScoringStrategy::ScoreBalanced.is_ml_model());
         assert!(!ScoringStrategy::S0.is_ml_model());
         assert!(!ScoringStrategy::S1.is_ml_model());
         assert!(ScoringStrategy::from_str("S99").is_err());
@@ -675,6 +712,14 @@ mod tests {
         .is_err());
         assert!(validate_strategy(
             RetrievalStrategy::RetrieveV0,
+            RankerStrategy::R1,
+            ScoringStrategy::ScoreBalanced,
+            PacingStrategy::P0,
+            BiddingStrategy::Basebid
+        )
+        .is_err());
+        assert!(validate_strategy(
+            RetrievalStrategy::RetrieveV0,
             RankerStrategy::R3,
             ScoringStrategy::ScoreR1,
             PacingStrategy::Pacing1,
@@ -685,6 +730,14 @@ mod tests {
             RetrievalStrategy::RetrieveV0,
             RankerStrategy::R3,
             ScoringStrategy::ScoreXgb,
+            PacingStrategy::Pacing1,
+            BiddingStrategy::AutobidV0
+        )
+        .is_ok());
+        assert!(validate_strategy(
+            RetrievalStrategy::RetrieveV0,
+            RankerStrategy::R3,
+            ScoringStrategy::ScoreBalanced,
             PacingStrategy::Pacing1,
             BiddingStrategy::AutobidV0
         )

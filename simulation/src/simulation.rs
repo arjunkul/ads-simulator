@@ -26,8 +26,9 @@ use ad_server::{
     ScoringStrategy, StrategyProfile,
 };
 use ads_ml::{
-    AdCandidate, ImpressionClickRef, ImpressionLogStore, ParallelLbfgsTrainer, PreparedScorer,
-    SufficientStatsPayload, TrainingConfig, XgboostTrainer, XgboostTrainingConfig,
+    AdCandidate, BalancedLbfgsTrainer, ImpressionClickRef, ImpressionLogStore,
+    ParallelLbfgsTrainer, PreparedScorer, SufficientStatsPayload, TrainingConfig, XgboostTrainer,
+    XgboostTrainingConfig,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -465,13 +466,25 @@ fn map_campaigns<'a>(
 
 enum DailyMlTrainer {
     ParallelLbfgs(ParallelLbfgsTrainer),
+    BalancedLbfgs(BalancedLbfgsTrainer),
     Xgboost(XgboostTrainer),
 }
 
 impl DailyMlTrainer {
-    fn spawn_for(scoring: ScoringStrategy) -> Result<Option<Self>, Error> {
+    fn spawn_for(
+        scoring: ScoringStrategy,
+        seed: u64,
+        threads: Option<usize>,
+    ) -> Result<Option<Self>, Error> {
         match scoring {
-            ScoringStrategy::ScoreR1 => Ok(Some(Self::ParallelLbfgs(ParallelLbfgsTrainer::new()))),
+            ScoringStrategy::ScoreR1 => Ok(Some(Self::ParallelLbfgs(match threads {
+                Some(n) => ParallelLbfgsTrainer::with_threads(n),
+                None => ParallelLbfgsTrainer::new(),
+            }))),
+            ScoringStrategy::ScoreBalanced => Ok(Some(Self::BalancedLbfgs(match threads {
+                Some(n) => BalancedLbfgsTrainer::with_threads_and_seed(n, seed),
+                None => BalancedLbfgsTrainer::new(seed),
+            }))),
             ScoringStrategy::ScoreXgb => Ok(Some(Self::Xgboost(XgboostTrainer::spawn()?))),
             _ => Ok(None),
         }
@@ -500,6 +513,16 @@ impl DailyMlTrainer {
                 )?;
                 Ok(model.prepare_scorer(user_refs, cat_refs, candidates))
             }
+            Self::BalancedLbfgs(balanced) => {
+                let model_out = store.map(|s| s.model_file_path(day));
+                let model = balanced.train_from_sufficient_stats(
+                    payload,
+                    day as u64,
+                    model_out.as_deref(),
+                    TrainingConfig::default(),
+                )?;
+                Ok(model.prepare_scorer(user_refs, cat_refs, candidates))
+            }
             Self::Xgboost(xgb) => {
                 let store = store.ok_or_else(|| {
                     Error::other("XGBoost trainer requires scratch directory for IPC")
@@ -519,13 +542,14 @@ impl DailyMlTrainer {
 }
 
 /// Run the 30-day CPC simulation with default ML training when an `ads-ml` scoring model
-/// (`Score-R1` native parallel L-BFGS or `Score-XGB` XGBoost GBDT) is active.
+/// (`Score-R1`, `Score-Balanced`, or `Score-XGB`) is active.
 pub fn run(marketplace: &Marketplace, config: Config) -> Result<Report<'_>, Error> {
     run_with_log_dir(marketplace, config, None)
 }
 
 /// Run the 30-day CPC simulation, optionally persisting daily `ads-ml` JSONL impression-click
-/// logs and trained ML model artifacts (`Score-R1` or `Score-XGB`) to `impression_log_dir`.
+/// logs and trained ML model artifacts (`Score-R1`, `Score-Balanced`, or `Score-XGB`) to
+/// `impression_log_dir`.
 pub fn run_with_log_dir<'a>(
     marketplace: &'a Marketplace,
     config: Config,
@@ -565,7 +589,7 @@ pub fn run_with_log_dir<'a>(
 
     let use_ml_scoring = config.scoring.is_ml_model();
     let write_daily_jsonl = impression_log_dir.is_some();
-    let mut trainer = DailyMlTrainer::spawn_for(config.scoring)?;
+    let mut trainer = DailyMlTrainer::spawn_for(config.scoring, config.seed, config.threads)?;
     let _temp_log_dir: Option<TempDir>;
     let log_store: Option<ImpressionLogStore> = if let Some(dir) = impression_log_dir {
         _temp_log_dir = None;
@@ -1303,5 +1327,52 @@ mod tests {
         .unwrap();
         assert_eq!(model_day_29["trainer"], ads_ml::PARALLEL_LBFGS_TRAINER_NAME);
         assert_eq!(model_day_29["summary"]["converged"], true);
+    }
+
+    #[test]
+    fn score_balanced_runs_50_50_subsampled_end_to_end_and_balances_ledgers() {
+        use super::run_with_log_dir;
+        use tempfile::TempDir;
+
+        let marketplace = generate_marketplace(42);
+        let log_dir = TempDir::new().unwrap();
+        let config = Config {
+            seed: 42,
+            campaign_budget_cents: Some(30_000),
+            cpc_cents: 100,
+            impressions: Some(30_000),
+            retrieval: RetrievalStrategy::RetrieveV0,
+            ranker: RankerStrategy::R3,
+            scoring: ScoringStrategy::ScoreBalanced,
+            pacing: PacingStrategy::P0,
+            bidding: BiddingStrategy::Basebid,
+            slate_size: 10,
+            ..Config::default()
+        };
+        let report_a = run_with_log_dir(&marketplace, config, Some(log_dir.path())).unwrap();
+        let report_b = run(&marketplace, config).unwrap();
+
+        assert_eq!(report_a, report_b);
+        assert_eq!(report_a.strategy.scoring, ScoringStrategy::ScoreBalanced);
+        assert_eq!(report_a.summary.activity.impressions, 30_000);
+        assert!(report_a.summary.activity.clicks > 0);
+        assert_eq!(
+            report_a.summary.remaining_budget_cents + report_a.summary.activity.spend_cents,
+            report_a.summary.budget_cents
+        );
+
+        let model_day_29: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(log_dir.path().join("model-day-29.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(model_day_29["trainer"], ads_ml::BALANCED_LBFGS_TRAINER_NAME);
+        assert_eq!(model_day_29["summary"]["converged"], true);
+        let trained_clicks = model_day_29["summary"]["clicks"].as_u64().unwrap();
+        let trained_impressions = model_day_29["summary"]["impressions"].as_u64().unwrap();
+        assert!(trained_clicks > 0);
+        // Exact 50-50 balanced training set: all positives + equal number of random negatives.
+        assert_eq!(trained_impressions, 2 * trained_clicks);
+        // Subsampled dataset uses only a tiny fraction of the ~29,000 cumulative impressions.
+        assert!(trained_impressions < 1_000);
     }
 }
