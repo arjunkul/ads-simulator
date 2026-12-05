@@ -156,8 +156,8 @@ fn cli_natural_replay_produces_r1_baseline_artifacts() {
         serde_json::from_str(&fs::read_to_string(out_dir.join(TIMESERIES_JSON_FILENAME)).unwrap())
             .unwrap();
     assert_eq!(ts.config.impressions, None);
-    assert_eq!(ts.summary.total_impressions, 360_000);
-    assert!(ts.summary.total_clicks > 500 && ts.summary.total_clicks < 1_000);
+    assert_eq!(ts.summary.total_impressions, 336_000);
+    assert!(ts.summary.total_clicks > 400 && ts.summary.total_clicks < 1_000);
     assert_eq!(ts.summary.total_spend_cents, ts.summary.total_clicks * 100);
 
     let svg = fs::read_to_string(out_dir.join(BUDGET_PLOT_SVG_FILENAME)).unwrap();
@@ -573,5 +573,5 @@ fn cli_explicit_ranking_scoring_pacing_recorded_across_all_artifacts() {
 
     let svg = fs::read_to_string(out_dir.join(sim_agent::BUDGET_PLOT_SVG_FILENAME)).unwrap();
     assert!(svg.contains("Retrieve-V0"));
-    assert!(svg.contains("Ranker R2 / Scoring S2 / Pacing P1 / bidding-autobid-v0 (Slate 20)"));
+    assert!(svg.contains("Ranker R2 / Scoring S2 / Pacing P1 / bidding-autobid-v0 (Slate 1)"));
 }

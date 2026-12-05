@@ -18,19 +18,23 @@ pub use ad_server::{
     run_first_price_auction, sample_pst_second_of_day, validate_strategy,
 };
 pub use simulation::{
-    Activity, CAMPAIGNS_PER_ADVERTISER, Campaign, Config, DAYS, DEFAULT_CPC_CENTS,
-    DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING,
-    DEFAULT_RANKER, DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL,
+    Activity, CAMPAIGNS_PER_ADVERTISER, Campaign, Config, DAYS, DEFAULT_BATCH_SIZE,
+    DEFAULT_CPC_CENTS, DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS,
+    DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
+    DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
     DailyActivity, Day, MAX_CLICK_PROBABILITY, OwnedCampaign, OwnedReport, Report, SCHEMA_VERSION,
     SimulationSpec, Summary, run, run_with_log_dir, simulation_spec,
 };
 pub use world_generator::{
-    CLICK_RNG_STREAM, ComboNoiseProfile, DEFAULT_DAILY_REQUESTS, DayGenerationStats,
-    GeneratedImpression, INTEREST_COUNT, PREFERENCE_RNG_STREAM, UserActivityOracle,
-    UserActivityOracleSpec, UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR,
-    VISIT_DEFAULT_SEED, VisitGenerator, VisitGeneratorConfig, VisitGeneratorSpec,
-    WORLD_MODEL_RNG_STREAM, WorldModel, WorldModelInfo, WorldModelV1Params,
-    generate_user_preferences, score_preference, user_activity_oracle_spec, visit_generator_spec,
+    BatchImpressionEvent, BatchThreadPool, CLICK_RNG_STREAM, ComboNoiseProfile,
+    DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT, DayGenerationStats, GeneratedImpression,
+    INTEREST_COUNT, MonotonicPstTimestampStream, PREFERENCE_RNG_STREAM, ParallelAdServingTarget,
+    TIMESTAMP_RNG_STREAM, UserActivityOracle, UserActivityOracleSpec, UserPreferenceProfile,
+    V1_NON_PREFERRED_BASE_CTR, VISIT_DEFAULT_SEED, VisitGenerator, VisitGeneratorConfig,
+    VisitGeneratorSpec, WORLD_MODEL_RNG_STREAM, Weekday, WorldModel, WorldModelInfo,
+    WorldModelV1Params, compute_daily_quotas, daily_requests_for_sim_day, default_thread_count,
+    generate_user_preferences, pst_second_from_quantile, score_preference,
+    user_activity_oracle_spec, visit_generator_spec,
 };
 
 #[cfg(test)]
@@ -38,10 +42,11 @@ mod tests {
     use world_generator::generate_marketplace;
 
     use crate::{
-        BiddingStrategy, CAMPAIGNS_PER_ADVERTISER, Config, DAYS, DEFAULT_BIDDING,
-        DEFAULT_CPC_CENTS, DEFAULT_DAILY_REQUESTS, DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS,
-        DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL,
-        DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL,
+        BiddingStrategy, CAMPAIGNS_PER_ADVERTISER, Config, DAYS, DEFAULT_BATCH_SIZE,
+        DEFAULT_BIDDING, DEFAULT_CPC_CENTS, DEFAULT_DAILY_REQUESTS,
+        DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_PACING,
+        DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SCORING, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
+        DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
         MAX_CLICK_PROBABILITY, OwnedReport, PacingStrategy, RankerStrategy, RetrievalStrategy,
         SCHEMA_VERSION, ScoringStrategy, SimulationSpec, WorldModel, run, simulation_spec,
     };
@@ -69,7 +74,16 @@ mod tests {
         assert_eq!(spec.default_pacing, DEFAULT_PACING);
         assert_eq!(spec.default_bidding, DEFAULT_BIDDING);
         assert_eq!(spec.default_slate_size, DEFAULT_SLATE_SIZE);
+        assert_eq!(spec.default_batch_size, DEFAULT_BATCH_SIZE);
         assert_eq!(spec.default_daily_requests, DEFAULT_DAILY_REQUESTS);
+        assert_eq!(
+            spec.default_weekend_visit_drop_rate,
+            DEFAULT_WEEKEND_VISIT_DROP_RATE
+        );
+        assert_eq!(
+            spec.default_weekend_ctr_drop_rate,
+            DEFAULT_WEEKEND_CTR_DROP_RATE
+        );
         assert_eq!(spec.default_world_model, DEFAULT_WORLD_MODEL);
 
         let json = serde_json::to_string(&spec).unwrap();
@@ -94,6 +108,10 @@ mod tests {
             bidding: BiddingStrategy::Basebid,
             slate_size: DEFAULT_SLATE_SIZE,
             world_model: WorldModel::V0,
+            weekend_visit_drop_rate: DEFAULT_WEEKEND_VISIT_DROP_RATE,
+            weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
+            batch_size: DEFAULT_BATCH_SIZE,
+            threads: None,
         };
         let report = run(&marketplace, config).unwrap();
 

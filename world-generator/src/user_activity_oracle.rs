@@ -23,6 +23,7 @@ use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::marketplace::{Advertiser, Category, Item, Marketplace};
+use crate::timestamp::Weekday;
 
 /// Number of distinct preferred categories assigned to each visitor.
 pub const INTEREST_COUNT: usize = 5;
@@ -36,30 +37,33 @@ pub const WORLD_MODEL_RNG_STREAM: u64 = 4;
 pub const MAX_CLICK_PROBABILITY: f64 = 0.04;
 /// Default baseline click probability for non-preferred categories under [`WorldModel::V1`].
 pub const V1_NON_PREFERRED_BASE_CTR: f64 = 0.002;
+/// Default fractional reduction applied to CTR means on weekends (Saturday/Sunday): 20% lower (`0.80x`).
+pub const DEFAULT_WEEKEND_CTR_DROP_RATE: f64 = 0.20;
 /// Default world model used when none is specified (`world-model-v0` preserves baselines).
 pub const DEFAULT_WORLD_MODEL: WorldModel = WorldModel::V0;
 
 // Hierarchical logit-space shift std-devs and per-impression noise std-dev bounds for world-model v1.
-const V1_GROUP_SHIFT_STD: f64 = 0.25;
-const V1_GROUP_NOISE_MIN: f64 = 0.05;
-const V1_GROUP_NOISE_MAX: f64 = 0.30;
+const V1_GROUP_SHIFT_STD: f64 = 0.15;
+const V1_GROUP_NOISE_MIN: f64 = 0.10;
+const V1_GROUP_NOISE_MAX: f64 = 0.16;
 
-const V1_CATEGORY_SHIFT_STD: f64 = 0.35;
-const V1_CATEGORY_NOISE_MIN: f64 = 0.05;
-const V1_CATEGORY_NOISE_MAX: f64 = 0.40;
+const V1_CATEGORY_SHIFT_STD: f64 = 0.20;
+const V1_CATEGORY_NOISE_MIN: f64 = 0.12;
+const V1_CATEGORY_NOISE_MAX: f64 = 0.20;
 
-const V1_ADVERTISER_SHIFT_STD: f64 = 0.20;
-const V1_ADVERTISER_NOISE_MIN: f64 = 0.05;
-const V1_ADVERTISER_NOISE_MAX: f64 = 0.25;
+const V1_ADVERTISER_SHIFT_STD: f64 = 0.12;
+const V1_ADVERTISER_NOISE_MIN: f64 = 0.08;
+const V1_ADVERTISER_NOISE_MAX: f64 = 0.14;
 
-const V1_COMBO_SHIFT_STD: f64 = 0.30;
-const V1_COMBO_NOISE_MIN: f64 = 0.05;
-const V1_COMBO_NOISE_MAX: f64 = 0.45;
+const V1_COMBO_SHIFT_STD: f64 = 0.18;
+const V1_COMBO_NOISE_MIN: f64 = 0.12;
+const V1_COMBO_NOISE_MAX: f64 = 0.20;
 
 /// Click-oracle world model version governing shopper click probabilities and noise injection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorldModel {
-    /// `world-model-v0`: Binary category-match oracle (`4%` preferred / `0%` non-preferred).
+    /// `world-model-v0`: Binary category-match oracle (`4%` preferred / `0%` non-preferred,
+    /// scaled by `(1 - weekend_ctr_drop_rate)` on weekends).
     #[default]
     #[serde(
         rename = "world-model-v0",
@@ -70,7 +74,8 @@ pub enum WorldModel {
     )]
     V0,
     /// `world-model-v1`: Hierarchical logit oracle with per-(group, category, advertiser) static
-    /// CTR shifts, varying per-impression stochastic noise, and noisy non-preferred background CTR.
+    /// CTR shifts, varying per-impression stochastic noise, noisy non-preferred background CTR,
+    /// and weekend CTR mean scaling.
     #[serde(
         rename = "world-model-v1",
         alias = "v1",
@@ -107,10 +112,10 @@ impl WorldModel {
     pub const fn description(self) -> &'static str {
         match self {
             WorldModel::V0 => {
-                "Binary category-match Bernoulli click model: 4.0% on user preferred categories and 0.0% otherwise"
+                "Binary category-match Bernoulli click model: 4.0% on user preferred categories (0.0% otherwise), reduced by 20% on weekends"
             }
             WorldModel::V1 => {
-                "Hierarchical logit click model injecting static CTR shifts and varying per-impression stochastic noise per retail group, category, and advertiser combo, with non-zero background CTR on non-preferred categories"
+                "Hierarchical logit click model injecting static CTR shifts and varying per-impression stochastic noise per retail group, category, and advertiser combo, with non-zero background CTR and 20% lower CTR means on weekends"
             }
         }
     }
@@ -118,9 +123,11 @@ impl WorldModel {
     /// Concise mathematical formula for dashboards and documentation.
     pub const fn formula(self) -> &'static str {
         match self {
-            WorldModel::V0 => "p(click | u, c) = 0.04 if c in prefs(u) else 0.0",
+            WorldModel::V0 => {
+                "p(click | u, c, d) = m_wknd(d) * (0.04 if c in prefs(u) else 0.0)"
+            }
             WorldModel::V1 => {
-                "p(click | u, g, c, a) = sigmoid(logit(p_base(u, c)) + mu_{g,c,a} + sigma_{g,c,a} * N(0,1))"
+                "p(click | u, g, c, a, d) = m_wknd(d) * sigmoid(logit(p_base(u, c)) + mu_{g,c,a} + sigma_{g,c,a} * N(0,1))"
             }
         }
     }
@@ -170,6 +177,7 @@ pub struct UserActivityOracleSpec {
     pub world_model_rng_stream: u64,
     pub max_click_probability: f64,
     pub v1_non_preferred_base_ctr: f64,
+    pub default_weekend_ctr_drop_rate: f64,
 }
 
 /// Return the live compiled specification of the `user_activity_oracle` module.
@@ -194,6 +202,7 @@ pub fn user_activity_oracle_spec() -> UserActivityOracleSpec {
         world_model_rng_stream: WORLD_MODEL_RNG_STREAM,
         max_click_probability: MAX_CLICK_PROBABILITY,
         v1_non_preferred_base_ctr: V1_NON_PREFERRED_BASE_CTR,
+        default_weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
     }
 }
 
@@ -245,7 +254,7 @@ pub struct WorldModelV1Params {
     group_effects: HashMap<String, EffectPair>,
     category_effects: HashMap<String, EffectPair>,
     advertiser_effects: HashMap<String, EffectPair>,
-    combo_effects: HashMap<(String, String), EffectPair>,
+    combo_effects: HashMap<String, HashMap<String, EffectPair>>,
 }
 
 impl WorldModelV1Params {
@@ -285,7 +294,8 @@ impl WorldModelV1Params {
         }
 
         let mut advertiser_effects = HashMap::with_capacity(advertisers.len());
-        let mut combo_effects = HashMap::new();
+        let mut combo_effects: HashMap<String, HashMap<String, EffectPair>> =
+            HashMap::with_capacity(advertisers.len());
         for adv in advertisers {
             let adv_shift = sample_standard_normal(&mut rng) * V1_ADVERTISER_SHIFT_STD;
             let adv_noise_std = rng.random_range(V1_ADVERTISER_NOISE_MIN..=V1_ADVERTISER_NOISE_MAX);
@@ -298,14 +308,12 @@ impl WorldModelV1Params {
             );
 
             let mut seen_cats = HashSet::new();
+            let adv_combos = combo_effects.entry(adv.id.clone()).or_default();
             for item in &adv.catalog {
                 if seen_cats.insert(item.category_id.as_str()) {
                     let shift = sample_standard_normal(&mut rng) * V1_COMBO_SHIFT_STD;
                     let noise_std = rng.random_range(V1_COMBO_NOISE_MIN..=V1_COMBO_NOISE_MAX);
-                    combo_effects.insert(
-                        (adv.id.clone(), item.category_id.clone()),
-                        EffectPair { shift, noise_std },
-                    );
+                    adv_combos.insert(item.category_id.clone(), EffectPair { shift, noise_std });
                 }
             }
         }
@@ -372,7 +380,8 @@ impl WorldModelV1Params {
             });
         let ac = self
             .combo_effects
-            .get(&(advertiser_id.to_owned(), category_id.to_owned()))
+            .get(advertiser_id)
+            .and_then(|cats| cats.get(category_id))
             .copied()
             .unwrap_or(EffectPair {
                 shift: 0.0,
@@ -423,11 +432,8 @@ impl WorldModelV1Params {
                 shift += e.shift;
                 noise_var += e.noise_std * e.noise_std;
             }
-            // Fast lookup via temporary key only when advertiser_id is present and combos exist.
-            if !self.combo_effects.is_empty()
-                && let Some(e) = self
-                    .combo_effects
-                    .get(&(advertiser_id.to_owned(), category_id.to_owned()))
+            if let Some(adv_combos) = self.combo_effects.get(advertiser_id)
+                && let Some(e) = adv_combos.get(category_id)
             {
                 shift += e.shift;
                 noise_var += e.noise_std * e.noise_std;
@@ -546,14 +552,17 @@ pub struct UserActivityOracle {
     profiles: Vec<UserPreferenceProfile>,
     user_index: HashMap<String, usize>,
     max_click_probability: f64,
+    weekend_ctr_drop_rate: f64,
+    current_weekday: Weekday,
     world_model: WorldModel,
     v1_params: Option<WorldModelV1Params>,
+    click_seed: u64,
     rng: ChaCha8Rng,
 }
 
 impl UserActivityOracle {
     /// Construct a new [`UserActivityOracle`] under [`WorldModel::V0`] with
-    /// [`MAX_CLICK_PROBABILITY`] (`4%` preferred / `0%` else).
+    /// [`MAX_CLICK_PROBABILITY`] (`4%` preferred / `0%` else) and [`DEFAULT_WEEKEND_CTR_DROP_RATE`].
     pub fn new(profiles: Vec<UserPreferenceProfile>, seed: u64) -> Result<Self, Error> {
         Self::with_max_click_probability(profiles, seed, MAX_CLICK_PROBABILITY)
     }
@@ -610,10 +619,27 @@ impl UserActivityOracle {
             profiles,
             user_index,
             max_click_probability,
+            weekend_ctr_drop_rate: DEFAULT_WEEKEND_CTR_DROP_RATE,
+            current_weekday: Weekday::from_sim_day(1),
             world_model,
             v1_params: resolved_v1_params,
+            click_seed: seed,
             rng,
         })
+    }
+
+    /// Configure the fractional CTR mean reduction applied on weekends (`[0.0, 1.0]`).
+    pub fn with_weekend_ctr_drop_rate(
+        mut self,
+        weekend_ctr_drop_rate: f64,
+    ) -> Result<Self, Error> {
+        if !weekend_ctr_drop_rate.is_finite() || !(0.0..=1.0).contains(&weekend_ctr_drop_rate) {
+            return Err(invalid(
+                "weekend_ctr_drop_rate must be finite and within [0.0, 1.0]",
+            ));
+        }
+        self.weekend_ctr_drop_rate = weekend_ctr_drop_rate;
+        Ok(self)
     }
 
     /// Generate visitor preferred categories from `user_ids` and `category_ids` and build a
@@ -660,6 +686,46 @@ impl UserActivityOracle {
             world_model,
             v1_params,
         )
+    }
+
+    /// Update the oracle's active simulation day (1-based), setting its [`Weekday`] context.
+    #[inline]
+    pub fn set_day(&mut self, day: usize) {
+        self.current_weekday = Weekday::from_sim_day(day);
+    }
+
+    /// Explicitly set the oracle's active [`Weekday`] context.
+    #[inline]
+    pub fn set_weekday(&mut self, weekday: Weekday) {
+        self.current_weekday = weekday;
+    }
+
+    /// Active [`Weekday`] currently governing weekend CTR scaling.
+    #[inline]
+    pub fn current_weekday(&self) -> Weekday {
+        self.current_weekday
+    }
+
+    /// Configured fractional CTR mean reduction applied on weekends (default `0.20` = 20% lower).
+    #[inline]
+    pub fn weekend_ctr_drop_rate(&self) -> f64 {
+        self.weekend_ctr_drop_rate
+    }
+
+    /// Multiplicative CTR factor for `weekday` (`1.0 - weekend_ctr_drop_rate` on Sat/Sun, `1.0` otherwise).
+    #[inline]
+    pub fn ctr_multiplier_for_weekday(&self, weekday: Weekday) -> f64 {
+        if weekday.is_weekend() {
+            1.0 - self.weekend_ctr_drop_rate
+        } else {
+            1.0
+        }
+    }
+
+    /// Active multiplicative CTR factor for the oracle's current [`Weekday`].
+    #[inline]
+    pub fn current_ctr_multiplier(&self) -> f64 {
+        self.ctr_multiplier_for_weekday(self.current_weekday)
     }
 
     /// Active [`WorldModel`] governing this oracle.
@@ -750,7 +816,8 @@ impl UserActivityOracle {
         match self.world_model {
             WorldModel::V0 => {
                 let score = score_preference(&self.profiles[idx], item);
-                Ok(self.rng.random_bool(self.max_click_probability * score))
+                let prob = self.max_click_probability * score * self.current_ctr_multiplier();
+                Ok(self.rng.random_bool(prob))
             }
             WorldModel::V1 => Ok(self.evaluate_click_for_index(idx, &item.category_id, "")),
         }
@@ -790,7 +857,11 @@ impl UserActivityOracle {
         advertiser_id: &str,
     ) -> f64 {
         let preferred = self.is_preferred(idx, category_id);
-        match self.world_model {
+        let ctr_mult = self.current_ctr_multiplier();
+        if ctr_mult <= 0.0 {
+            return 0.0;
+        }
+        let weekday_prob = match self.world_model {
             WorldModel::V0 => {
                 if preferred {
                     self.max_click_probability
@@ -804,19 +875,21 @@ impl UserActivityOracle {
                     return 0.0;
                 }
                 if base_p >= 1.0 {
-                    return 1.0;
+                    1.0
+                } else {
+                    let effect = self
+                        .v1_params
+                        .as_ref()
+                        .map(|p| p.combined_effect(category_id, advertiser_id))
+                        .unwrap_or(EffectPair {
+                            shift: 0.0,
+                            noise_std: 0.0,
+                        });
+                    sigmoid(logit(base_p) + effect.shift)
                 }
-                let effect = self
-                    .v1_params
-                    .as_ref()
-                    .map(|p| p.combined_effect(category_id, advertiser_id))
-                    .unwrap_or(EffectPair {
-                        shift: 0.0,
-                        noise_std: 0.0,
-                    });
-                sigmoid(logit(base_p) + effect.shift)
             }
-        }
+        };
+        (weekday_prob * ctr_mult).clamp(0.0, 1.0)
     }
 
     /// Sample the per-impression click probability (with stochastic noise applied under
@@ -834,15 +907,30 @@ impl UserActivityOracle {
         Ok(self.draw_impression_probability(idx, category_id, advertiser_id))
     }
 
+    /// Return a freshly initialized ChaCha8 RNG keyed for this oracle's click stream
+    /// (`CLICK_RNG_STREAM`), suitable for deterministic per-request `set_word_pos` seeking
+    /// across worker threads.
     #[inline]
-    fn draw_impression_probability(
-        &mut self,
+    pub fn click_rng_base(&self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.click_seed);
+        rng.set_stream(CLICK_RNG_STREAM);
+        rng
+    }
+
+    #[inline]
+    fn draw_impression_probability_with_rng(
+        &self,
         idx: usize,
         category_id: &str,
         advertiser_id: &str,
+        rng: &mut ChaCha8Rng,
     ) -> f64 {
+        let ctr_mult = self.current_ctr_multiplier();
+        if ctr_mult <= 0.0 {
+            return 0.0;
+        }
         let preferred = self.is_preferred(idx, category_id);
-        match self.world_model {
+        let weekday_prob = match self.world_model {
             WorldModel::V0 => {
                 if preferred {
                     self.max_click_probability
@@ -856,18 +944,110 @@ impl UserActivityOracle {
                     return 0.0;
                 }
                 if base_p >= 1.0 {
-                    return 1.0;
+                    1.0
+                } else {
+                    let effect = self
+                        .v1_params
+                        .as_ref()
+                        .map(|p| p.combined_effect(category_id, advertiser_id))
+                        .unwrap_or(EffectPair {
+                            shift: 0.0,
+                            noise_std: 0.0,
+                        });
+                    let eps = sample_standard_normal(rng);
+                    sigmoid(logit(base_p) + effect.shift + effect.noise_std * eps)
                 }
-                let effect = self
-                    .v1_params
-                    .as_ref()
-                    .map(|p| p.combined_effect(category_id, advertiser_id))
-                    .unwrap_or(EffectPair {
-                        shift: 0.0,
-                        noise_std: 0.0,
-                    });
-                let eps = sample_standard_normal(&mut self.rng);
-                sigmoid(logit(base_p) + effect.shift + effect.noise_std * eps)
+            }
+        };
+        (weekday_prob * ctr_mult).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn draw_impression_probability(
+        &mut self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+    ) -> f64 {
+        let ctr_mult = self.current_ctr_multiplier();
+        if ctr_mult <= 0.0 {
+            return 0.0;
+        }
+        let preferred = self.is_preferred(idx, category_id);
+        let weekday_prob = match self.world_model {
+            WorldModel::V0 => {
+                if preferred {
+                    self.max_click_probability
+                } else {
+                    0.0
+                }
+            }
+            WorldModel::V1 => {
+                let base_p = self.v1_base_probability(preferred);
+                if base_p <= 0.0 {
+                    return 0.0;
+                }
+                if base_p >= 1.0 {
+                    1.0
+                } else {
+                    let effect = self
+                        .v1_params
+                        .as_ref()
+                        .map(|p| p.combined_effect(category_id, advertiser_id))
+                        .unwrap_or(EffectPair {
+                            shift: 0.0,
+                            noise_std: 0.0,
+                        });
+                    let eps = sample_standard_normal(&mut self.rng);
+                    sigmoid(logit(base_p) + effect.shift + effect.noise_std * eps)
+                }
+            }
+        };
+        (weekday_prob * ctr_mult).clamp(0.0, 1.0)
+    }
+
+    /// Read-only thread-safe click evaluation using an explicit caller-provided RNG (used by
+    /// parallel batch workers).
+    #[inline]
+    pub fn evaluate_click_with_rng(
+        &self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+        rng: &mut ChaCha8Rng,
+    ) -> bool {
+        let prob = self.draw_impression_probability_with_rng(idx, category_id, advertiser_id, rng);
+        if prob <= 0.0 {
+            false
+        } else {
+            rng.random_bool(prob)
+        }
+    }
+
+    /// Read-only thread-safe click evaluation seeking `rng` to `word_pos` lazily only when a
+    /// random draw is actually required (avoids flushing ChaCha8 state on 0%-CTR non-preferred
+    /// impressions under [`WorldModel::V0`]).
+    #[inline]
+    pub fn evaluate_click_at_word_pos(
+        &self,
+        idx: usize,
+        category_id: &str,
+        advertiser_id: &str,
+        word_pos: u128,
+        rng: &mut ChaCha8Rng,
+    ) -> bool {
+        match self.world_model {
+            WorldModel::V0 => {
+                let prob = self.max_click_probability * self.current_ctr_multiplier();
+                if prob <= 0.0 || !self.is_preferred(idx, category_id) {
+                    return false;
+                }
+                rng.set_word_pos(word_pos);
+                rng.random_bool(prob)
+            }
+            WorldModel::V1 => {
+                rng.set_word_pos(word_pos);
+                self.evaluate_click_with_rng(idx, category_id, advertiser_id, rng)
             }
         }
     }
@@ -889,9 +1069,10 @@ mod tests {
     use std::str::FromStr;
 
     use crate::marketplace::{Item, generate_marketplace};
+    use crate::timestamp::Weekday;
     use crate::user_activity_oracle::{
-        CLICK_RNG_STREAM, DEFAULT_WORLD_MODEL, INTEREST_COUNT, MAX_CLICK_PROBABILITY,
-        PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
+        CLICK_RNG_STREAM, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL, INTEREST_COUNT,
+        MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
         V1_NON_PREFERRED_BASE_CTR, WORLD_MODEL_RNG_STREAM, WorldModel, generate_user_preferences,
         score_preference, user_activity_oracle_spec,
     };
@@ -1202,6 +1383,57 @@ mod tests {
     }
 
     #[test]
+    fn weekend_lowers_ctr_means_by_configured_fraction_for_v0_and_v1() {
+        let mp = generate_marketplace(42);
+        let mut oracle_v0 = UserActivityOracle::from_marketplace(
+            &mp,
+            42,
+            42,
+            MAX_CLICK_PROBABILITY,
+            WorldModel::V0,
+        )
+        .unwrap();
+        let mut oracle_v1 = UserActivityOracle::from_marketplace(
+            &mp,
+            42,
+            42,
+            MAX_CLICK_PROBABILITY,
+            WorldModel::V1,
+        )
+        .unwrap();
+
+        let pref_cat = oracle_v0.preferred_categories("user-0001").unwrap()[0].clone();
+        let adv = mp.advertisers[0].id.clone();
+
+        // Day 1 (Thursday) = weekday (1.0x), Day 3 (Saturday) = weekend (0.80x).
+        oracle_v0.set_day(1);
+        let v0_wkday = oracle_v0
+            .click_probability_for_ad("user-0001", &pref_cat, &adv)
+            .unwrap();
+        oracle_v0.set_day(3);
+        let v0_wknd = oracle_v0
+            .click_probability_for_ad("user-0001", &pref_cat, &adv)
+            .unwrap();
+        assert!((v0_wkday - MAX_CLICK_PROBABILITY).abs() < 1e-12);
+        assert!(
+            (v0_wknd - MAX_CLICK_PROBABILITY * (1.0 - DEFAULT_WEEKEND_CTR_DROP_RATE)).abs() < 1e-12
+        );
+
+        oracle_v1.set_weekday(Weekday::Thursday);
+        let v1_wkday = oracle_v1
+            .click_probability_for_ad("user-0001", &pref_cat, &adv)
+            .unwrap();
+        oracle_v1.set_weekday(Weekday::Sunday);
+        let v1_wknd = oracle_v1
+            .click_probability_for_ad("user-0001", &pref_cat, &adv)
+            .unwrap();
+        assert!(
+            (v1_wknd - v1_wkday * (1.0 - DEFAULT_WEEKEND_CTR_DROP_RATE)).abs() < 1e-12,
+            "v1 weekend CTR ({v1_wknd}) must equal 0.80 * weekday CTR ({v1_wkday})"
+        );
+    }
+
+    #[test]
     fn spec_reports_user_activity_oracle_constants_and_world_models() {
         let spec = user_activity_oracle_spec();
         assert_eq!(spec.crate_name, "world-generator");
@@ -1216,5 +1448,9 @@ mod tests {
         assert_eq!(spec.world_model_rng_stream, WORLD_MODEL_RNG_STREAM);
         assert_eq!(spec.max_click_probability, MAX_CLICK_PROBABILITY);
         assert_eq!(spec.v1_non_preferred_base_ctr, V1_NON_PREFERRED_BASE_CTR);
+        assert_eq!(
+            spec.default_weekend_ctr_drop_rate,
+            DEFAULT_WEEKEND_CTR_DROP_RATE
+        );
     }
 }

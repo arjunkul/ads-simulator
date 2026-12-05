@@ -18,15 +18,15 @@ use rand::seq::IndexedRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
-use world_generator::{AdServingTarget, Item, Marketplace};
+use world_generator::{AdServingTarget, Item, Marketplace, ParallelAdServingTarget};
 
 pub use bidding::{
     AuctionWinner, Bid, BiddingStrategy, DEFAULT_BIDDING, compute_bid, run_first_price_auction,
 };
 pub use ranker::{
     AdsRanker, R1_SLATE_SIZE, R1RandomBudgetedRanker, R2_EPSILON, R2_SLATE_SIZE,
-    R2_UCB_EXPLORATION_C, R2OnlineCtrRanker, R3_SLATE_SIZE, R3GreedyTopKRanker, RankerStrategy,
-    ServingContext,
+    R2_UCB_EXPLORATION_C, R2OnlineCtrRanker, R3_SLATE_SIZE, R3GreedyTopKRanker, RankerScratch,
+    RankerStrategy, ServingContext,
 };
 pub use retrieval::{
     ActiveBudgetRetriever, CampaignRetriever, DEFAULT_RETRIEVAL, RETRIEVE_V0_MAX_CANDIDATES,
@@ -37,7 +37,7 @@ pub use strategy::{
     StrategyProfile, daily_budget_cents, pacing_1_unlock_second, validate_strategy,
 };
 pub use timestamp::{
-    HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL,
+    HOURS_PER_DAY, PstTimestamp, SECONDS_PER_DAY, SECONDS_PER_HOUR, TIMEZONE_LABEL, Weekday,
     sample_pst_second_of_day,
 };
 
@@ -325,6 +325,15 @@ pub struct AdResponse {
     pub ads: Vec<ServedAd>,
 }
 
+/// Worker-local reusable scratch buffers for zero-allocation parallel batch ad serving.
+#[derive(Clone, Debug, Default)]
+pub struct ServingScratch {
+    pub retrieved: Vec<usize>,
+    pub paced: Vec<usize>,
+    pub ranker: RankerScratch,
+    pub selected: Vec<usize>,
+}
+
 /// Stateful ad-server owning campaign budgets, an O(1) [`CampaignRetriever`] index (`Retrieve-V0`),
 /// optional `ads-ml` [`PreparedScorer`] (`Score-R1`, `Score-XGB`), and explicit 5-axis serving
 /// strategies (`Retrieval × Pacing × Bidding × Scoring × Ranking`).
@@ -332,6 +341,7 @@ pub struct AdServer {
     config: AdServerConfig,
     campaigns: Vec<CampaignState>,
     retriever: Box<dyn CampaignRetriever>,
+    user_ids: Vec<String>,
     user_index_lookup: HashMap<String, usize>,
     ml_scorer: Option<PreparedScorer>,
     paced_indices: Vec<usize>,
@@ -456,11 +466,11 @@ impl AdServer {
 
         let initial_budgets: Vec<u64> = campaigns.iter().map(|c| c.budget_cents).collect();
         let retriever = build_retriever(config.retrieval, &initial_budgets, config.cpc_cents);
-        let user_index_lookup: HashMap<String, usize> = marketplace
-            .users
+        let user_ids: Vec<String> = marketplace.users.iter().map(|u| u.id.clone()).collect();
+        let user_index_lookup: HashMap<String, usize> = user_ids
             .iter()
             .enumerate()
-            .map(|(idx, u)| (u.id.clone(), idx))
+            .map(|(idx, id)| (id.clone(), idx))
             .collect();
         let paced_indices = Vec::with_capacity(campaigns.len());
 
@@ -468,6 +478,7 @@ impl AdServer {
             config,
             campaigns,
             retriever,
+            user_ids,
             user_index_lookup,
             ml_scorer: None,
             paced_indices,
@@ -520,19 +531,51 @@ impl AdServer {
         Ok(self.serve_ads(user_id))
     }
 
-    /// Serve a set of ads from distinct retrieved, paced, scored, bid, and ranked campaigns for `user_id`.
+    /// Convenience helper setting `day` (`1..=30`) before serving up to `requested_ads` ads for `user_id`.
+    pub fn serve_ads_for_day_with_slots(
+        &mut self,
+        day: usize,
+        user_id: &str,
+        requested_ads: usize,
+    ) -> Result<AdResponse, Error> {
+        self.set_day(day)?;
+        Ok(self.serve_ads_with_slots(user_id, requested_ads))
+    }
+
+    /// Serve up to `slate_size()` ads from distinct retrieved, paced, scored, bid, and ranked
+    /// campaigns for `user_id`.
+    pub fn serve_ads(&mut self, user_id: &str) -> AdResponse {
+        let requested_ads = self.ranker.slate_size();
+        self.serve_ads_with_slots(user_id, requested_ads)
+    }
+
+    /// Serve up to `requested_ads` ads (as requested by the world model) from distinct retrieved,
+    /// paced, scored, bid, and ranked campaigns for `user_id`.
     ///
     /// Guarantees:
     /// - Stage 1 (Retrieval): O(20) lookup via [`CampaignRetriever`] (`Retrieve-V0`, up to 20 funded campaigns).
     /// - Stage 2 (Pacing): Applies [`PacingStrategy`] (`P0`/`P1`/`P2`/`pacing-1`) for `(day, second_of_day)`.
-    /// - Stage 3–5 (Scoring, Bidding, Ranking): Scores & bids candidates and selects up to `slate_size()`
-    ///   distinct funded campaigns.
-    pub fn serve_ads(&mut self, user_id: &str) -> AdResponse {
+    /// - Stage 3–5 (Scoring, Bidding, Ranking): Scores & bids candidates and selects at most
+    ///   `requested_ads` distinct funded campaigns across every scoring strategy (`S0`–`S3`,
+    ///   `Score-R1`, `Score-XGB`).
+    pub fn serve_ads_with_slots(&mut self, user_id: &str, requested_ads: usize) -> AdResponse {
         let retrieval = self.config.retrieval;
         let strategy = self.ranker.strategy();
         let scoring = self.config.scoring;
         let pacing = self.config.pacing;
         let bidding = self.config.bidding;
+        if requested_ads == 0 {
+            return AdResponse {
+                user_id: user_id.to_owned(),
+                retrieval,
+                strategy,
+                scoring,
+                pacing,
+                bidding,
+                ads: Vec::new(),
+            };
+        }
+
         let user_index = self.user_index_lookup.get(user_id).copied();
         let req = RetrievalRequest {
             day: self.current_day,
@@ -555,11 +598,12 @@ impl AdServer {
             };
         }
 
-        let max_ads = self.ranker.slate_size();
+        let max_ads = requested_ads;
         let ctx = ServingContext {
             user_index,
             ml_scorer: self.ml_scorer.as_ref(),
             bidding,
+            requested_ads: Some(requested_ads),
         };
         let selected = if pacing == PacingStrategy::P0 {
             self.ranker.select_campaigns_with_context(
@@ -770,12 +814,8 @@ impl AdServingTarget for AdServer {
         AdServer::set_second_of_day(self, second_of_day)
     }
 
-    fn uses_pst_diurnal_timestamps(&self) -> bool {
-        self.pacing() == PacingStrategy::Pacing1
-    }
-
-    fn serve_ads(&mut self, user_id: &str) -> Self::Response {
-        AdServer::serve_ads(self, user_id)
+    fn serve_ads(&mut self, user_id: &str, requested_ads: usize) -> Self::Response {
+        AdServer::serve_ads_with_slots(self, user_id, requested_ads)
     }
 
     fn into_response_parts(response: Self::Response) -> (String, Vec<Self::Ad>) {
@@ -805,6 +845,134 @@ impl AdServingTarget for AdServer {
         clicked: bool,
     ) -> Result<Option<u64>, Error> {
         AdServer::record_impression(self, day, campaign_index, clicked)
+    }
+}
+
+impl ParallelAdServingTarget for AdServer {
+    type Scratch = ServingScratch;
+
+    #[inline]
+    fn serving_rng_base(&self) -> ChaCha8Rng {
+        ChaCha8Rng::seed_from_u64(self.config.seed)
+    }
+
+    #[inline]
+    fn serve_batch_item_readonly(
+        &self,
+        user_index: usize,
+        user_id: &str,
+        second_of_day: u32,
+        requested_ads: usize,
+        rng: &mut ChaCha8Rng,
+        scratch: &mut Self::Scratch,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        if requested_ads == 0 {
+            return;
+        }
+
+        let resolved_user_index = if self.user_ids.get(user_index).map(String::as_str)
+            == Some(user_id)
+        {
+            Some(user_index)
+        } else {
+            self.user_index_lookup.get(user_id).copied()
+        };
+
+        let req = RetrievalRequest {
+            day: self.current_day,
+            user_id,
+            user_index: resolved_user_index.unwrap_or(0),
+            organic_category_id: "",
+            organic_category_index: 0,
+        };
+
+        self.retriever
+            .retrieve_readonly(&req, rng, &mut scratch.retrieved);
+        if scratch.retrieved.is_empty() {
+            return;
+        }
+
+        let pacing = self.config.pacing;
+        let candidates: &[usize] = if pacing == PacingStrategy::P0 {
+            &scratch.retrieved
+        } else {
+            pacing.filter_eligible(
+                self.current_day,
+                DAYS,
+                second_of_day,
+                self.config.cpc_cents,
+                &scratch.retrieved,
+                &self.campaigns,
+                rng,
+                &mut scratch.paced,
+            );
+            if scratch.paced.is_empty() {
+                return;
+            }
+            &scratch.paced
+        };
+
+        let ctx = ServingContext {
+            user_index: resolved_user_index,
+            ml_scorer: self.ml_scorer.as_ref(),
+            bidding: self.config.bidding,
+            requested_ads: Some(requested_ads),
+        };
+
+        self.ranker.select_campaigns_into(
+            user_id,
+            candidates,
+            &self.campaigns,
+            &ctx,
+            rng,
+            &mut scratch.ranker,
+            &mut scratch.selected,
+        );
+
+        let cpc = self.config.cpc_cents;
+        if requested_ads == 1 {
+            for &campaign_index in &scratch.selected {
+                if let Some(campaign) = self.campaigns.get(campaign_index)
+                    && campaign.has_budget(cpc)
+                {
+                    out.push(campaign_index);
+                    return;
+                }
+            }
+            return;
+        }
+
+        for &campaign_index in &scratch.selected {
+            if out.len() >= requested_ads {
+                break;
+            }
+            let Some(campaign) = self.campaigns.get(campaign_index) else {
+                continue;
+            };
+            if !campaign.has_budget(cpc) || out.contains(&campaign_index) {
+                continue;
+            }
+            out.push(campaign_index);
+        }
+    }
+
+    #[inline]
+    fn campaign_has_budget(&self, campaign_index: usize) -> bool {
+        self.campaigns
+            .get(campaign_index)
+            .is_some_and(|c| c.has_budget(self.config.cpc_cents))
+    }
+
+    #[inline]
+    fn campaign_category_id(&self, campaign_index: usize) -> &str {
+        self.campaigns[campaign_index].category_id.as_str()
+    }
+
+    #[inline]
+    fn campaign_advertiser_id(&self, campaign_index: usize) -> &str {
+        self.campaigns[campaign_index].advertiser_id.as_str()
     }
 }
 
@@ -1155,7 +1323,7 @@ mod tests {
         assert_eq!(spec.default_scoring, crate::ScoringStrategy::S0);
         assert_eq!(spec.default_pacing, crate::PacingStrategy::P0);
         assert_eq!(spec.default_bidding, crate::BiddingStrategy::Basebid);
-        assert_eq!(spec.default_slate_size, 20);
+        assert_eq!(spec.default_slate_size, 1);
         assert_eq!(spec.supported_retrievers.len(), 1);
         assert_eq!(spec.supported_rankers.len(), 3);
         assert_eq!(spec.supported_scorers.len(), 6);
@@ -1172,6 +1340,8 @@ mod tests {
         let user_ids: Vec<String> = mp.users.iter().map(|u| u.id.clone()).collect();
         let category_ids: Vec<String> = mp.categories.iter().map(|c| c.id.clone()).collect();
 
+        // Even when AdServer is configured with slate_size = 20, VisitGenerator defaults to
+        // 1 slot per visitor so the world only accepts the top 1 ad per request.
         let mut ad_server = AdServer::from_marketplace(
             &mp,
             AdServerConfig {
@@ -1203,14 +1373,15 @@ mod tests {
         let day1 = generator
             .run_day(1, &mut ad_server, |imp| {
                 assert!(!imp.clicked);
+                assert_eq!(imp.slot_position, 1);
                 if imp.request_id == 1 {
                     assert!(seen_req1.insert(imp.ad.campaign_id.clone()));
                 }
             })
             .unwrap();
-        assert_eq!(day1.impressions, 34);
-        assert_eq!(day1.ad_requests, 2);
-        assert_eq!(seen_req1.len(), 20);
+        assert_eq!(day1.impressions, 36);
+        assert_eq!(day1.ad_requests, 36);
+        assert_eq!(seen_req1.len(), 1);
 
         // Unaffordable budget cannot meet a target.
         let mut broke_server = AdServer::from_marketplace(
@@ -1220,7 +1391,7 @@ mod tests {
                 campaign_budget_cents: Some(50),
                 cpc_cents: 100,
                 ranker: RankerStrategy::R1,
-                slate_size: 20,
+                slate_size: 1,
                 ..AdServerConfig::default()
             },
         )
@@ -1240,5 +1411,191 @@ mod tests {
         .unwrap();
         let err = gen2.run_day(1, &mut broke_server, |_| {}).unwrap_err();
         assert!(err.to_string().contains("cannot be reached on day 1"));
+    }
+
+    #[test]
+    fn all_scoring_strategies_produce_exact_ad_count_requested_by_world_model() {
+        let mp = generate_marketplace(42);
+        let user_ids: Vec<String> = mp.users.iter().map(|u| u.id.clone()).collect();
+        let category_ids: Vec<String> = mp.categories.iter().map(|c| c.id.clone()).collect();
+
+        // Test every scoring strategy across all compatible rankers and both bidding modes:
+        // 1. World requests 1 ad while AdServer static slate_size = 20 -> must produce exactly 1 ad.
+        // 2. World requests 4 ads while AdServer static slate_size = 1 -> must produce exactly 4 ads.
+        // 3. Zero requested ads -> must produce 0 ads.
+        let scenarios = [(20usize, 1usize), (1usize, 4usize)];
+
+        for &scoring in crate::ScoringStrategy::all() {
+            let rankers: &[RankerStrategy] = if scoring == crate::ScoringStrategy::S0 {
+                &[RankerStrategy::R1, RankerStrategy::R2, RankerStrategy::R3]
+            } else {
+                &[RankerStrategy::R2, RankerStrategy::R3]
+            };
+
+            for &ranker in rankers {
+                for &bidding in crate::BiddingStrategy::all() {
+                    for &(server_slate_size, world_slots) in &scenarios {
+                        let mut ad_server = AdServer::from_marketplace(
+                            &mp,
+                            AdServerConfig {
+                                seed: 42,
+                                campaign_budget_cents: Some(50_000),
+                                cpc_cents: 100,
+                                ranker,
+                                scoring,
+                                bidding,
+                                slate_size: server_slate_size,
+                                ..AdServerConfig::default()
+                            },
+                        )
+                        .unwrap();
+
+                        // Zero-slot request always returns an empty response.
+                        let zero_resp = ad_server.serve_ads_with_slots("user-0001", 0);
+                        assert!(zero_resp.ads.is_empty());
+
+                        let mut generator = VisitGenerator::new(
+                            user_ids.clone(),
+                            category_ids.clone(),
+                            VisitGeneratorConfig {
+                                seed: 42,
+                                slots_per_visit: world_slots,
+                                ..VisitGeneratorConfig::default()
+                            },
+                        )
+                        .unwrap();
+
+                        // Cold-start request directly driven by VisitGenerator:
+                        let (_, cold_resp) = generator.generate_request(&mut ad_server).unwrap();
+                        assert_eq!(
+                            cold_resp.ads.len(),
+                            world_slots,
+                            "cold-start mismatch for scoring={scoring}, ranker={ranker}, bidding={bidding}, server_slate={server_slate_size}, world_slots={world_slots}"
+                        );
+                        for (pos, ad) in cold_resp.ads.iter().enumerate() {
+                            assert_eq!(ad.slot_position, pos + 1);
+                        }
+
+                        // Record impressions across all 500 campaigns so subsequent requests exercise
+                        // the observed scoring path (UCB1 / empirical CTR / eCPM / ML fallback).
+                        for c_idx in 0..ad_server.campaigns().len() {
+                            ad_server
+                                .record_impression(1, c_idx, c_idx % 25 == 0)
+                                .unwrap();
+                        }
+
+                        let (_, observed_resp) =
+                            generator.generate_request(&mut ad_server).unwrap();
+                        assert_eq!(
+                            observed_resp.ads.len(),
+                            world_slots,
+                            "observed mismatch for scoring={scoring}, ranker={ranker}, bidding={bidding}, server_slate={server_slate_size}, world_slots={world_slots}"
+                        );
+                        let unique_campaigns: HashSet<_> = observed_resp
+                            .ads
+                            .iter()
+                            .map(|a| a.campaign_index)
+                            .collect();
+                        assert_eq!(unique_campaigns.len(), world_slots);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visit_generator_timestamps_are_monotonic_and_algorithm_independent() {
+        let mp = generate_marketplace(42);
+        let gen_cfg = VisitGeneratorConfig {
+            seed: 42,
+            preference_seed: Some(42),
+            daily_requests: 600,
+            batch_size: 200,
+            threads: Some(2),
+            ..VisitGeneratorConfig::default()
+        };
+
+        let mut p0_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R1,
+                pacing: crate::PacingStrategy::P0,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut p1_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R2,
+                scoring: crate::ScoringStrategy::S1,
+                pacing: crate::PacingStrategy::Pacing1,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut par_server = AdServer::from_marketplace(
+            &mp,
+            AdServerConfig {
+                seed: 42,
+                campaign_budget_cents: Some(500_000),
+                cpc_cents: 100,
+                ranker: RankerStrategy::R1,
+                pacing: crate::PacingStrategy::P0,
+                slate_size: 1,
+                ..AdServerConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut gen_p0 = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+        let mut gen_p1 = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+        let mut gen_par = VisitGenerator::from_marketplace(&mp, gen_cfg).unwrap();
+
+        let mut p0_ts = Vec::with_capacity(600);
+        gen_p0
+            .run_day(1, &mut p0_server, |imp| p0_ts.push(imp.second_of_day))
+            .unwrap();
+
+        let mut p1_ts = Vec::with_capacity(600);
+        gen_p1
+            .run_day(1, &mut p1_server, |imp| p1_ts.push(imp.second_of_day))
+            .unwrap();
+
+        let mut par_ts = Vec::with_capacity(600);
+        gen_par
+            .run_day_parallel(1, &mut par_server, |ev| {
+                par_ts.push(ev.second_of_day);
+            })
+            .unwrap();
+
+        assert_eq!(p0_ts.len(), 600);
+        assert!(p0_ts.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(p0_ts, par_ts);
+        // Under Pacing1 early-morning visits before campaigns unlock may serve 0 ads,
+        // so emitted impression timestamps form a monotonic subsequence of the exact same
+        // upstream visit timestamp stream, and every impression timestamp matches the
+        // corresponding visit's timestamp.
+        assert!(p1_ts.windows(2).all(|w| w[0] <= w[1]));
+        assert!(!p1_ts.is_empty());
+        let mut idx = 0usize;
+        for &ts in &p1_ts {
+            while idx < p0_ts.len() && p0_ts[idx] != ts {
+                idx += 1;
+            }
+            assert!(
+                idx < p0_ts.len(),
+                "Pacing1 timestamp {ts} was not found in upstream P0 timestamp stream"
+            );
+            idx += 1;
+        }
     }
 }

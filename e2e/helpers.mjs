@@ -1414,17 +1414,20 @@ export function formatUsdCandidates(cents) {
 
 /**
  * Assert zero legacy/rogue .py files exist in repoRoot (excluding .git, .agents, target,
- * and the sanctioned ml/pytorch/ PyTorch CTR training subsystem introduced by ads-ml).
+ * and the sanctioned ads-marketplace/ml/ CTR training subsystems introduced by ads-ml).
  */
 export function assertZeroPythonFiles(repoRoot = REPO_ROOT) {
   const files = listRepoFiles(repoRoot, new Set([".git", ".agents", "target"]));
   const pyFiles = files.filter(
-    (f) => f.toLowerCase().endsWith(".py") && !f.startsWith("ml/pytorch/"),
+    (f) =>
+      f.toLowerCase().endsWith(".py") &&
+      !f.startsWith("ads-marketplace/ml/pytorch/") &&
+      !f.startsWith("ads-marketplace/ml/xgboost/"),
   );
   assert.deepStrictEqual(
     pyFiles,
     [],
-    `Expected zero legacy .py files outside ml/pytorch/ in ${repoRoot}, found: ${pyFiles.join(", ")}`,
+    `Expected zero legacy .py files outside ads-marketplace/ml/ in ${repoRoot}, found: ${pyFiles.join(", ")}`,
   );
   return files;
 }

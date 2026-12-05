@@ -25,7 +25,8 @@ export const tests = [
         (f) =>
           /\.(pyc|pyo|pyd)$/i.test(f) ||
           (/(^|\/)(requirements\.txt|pyproject\.toml|setup\.py|setup\.cfg|Pipfile)$/i.test(f) &&
-            f !== "ml/pytorch/requirements.txt"),
+            f !== "ads-marketplace/ml/pytorch/requirements.txt" &&
+            f !== "ads-marketplace/ml/xgboost/requirements.txt"),
       );
       assert.deepStrictEqual(badFiles, [], `Unexpected Python artifacts found: ${badFiles.join(", ")}`);
 
@@ -75,12 +76,12 @@ export const tests = [
 
       for (const member of [
         "world-generator",
-        "ml",
-        "ad-server",
+        "ads-marketplace/ml",
+        "ads-marketplace/ad-server",
         "simulation",
-        "simulation-analyzer",
+        "simulation/simulation-analyzer",
         "sim-agent",
-        "dashboard",
+        "simulation/dashboard",
       ]) {
         const manifestPath = path.join(ctx.repoRoot, member, "Cargo.toml");
         assert.ok(fs.existsSync(manifestPath), `Expected member manifest: ${member}/Cargo.toml`);

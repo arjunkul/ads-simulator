@@ -284,21 +284,27 @@ pub fn build_catalog() -> SimulatorCatalog {
             stage: "World Generation".into(),
             source_files: vec![
                 "world-generator/src/visit_generator.rs".into(),
+                "world-generator/src/thread_pool.rs".into(),
                 "world-generator/src/timestamp.rs".into(),
                 "simulation/src/bin/visit_generator.rs".into(),
             ],
-            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with optional PST diurnal timestamps, drives AdServer::serve_ads(user_id) via AdServingTarget, and coordinates click feedback.".into(),
+            summary: "Samples preference-independent shopper visits across 30 days (Stream 1) with monotonic PST diurnal timestamps (Stream 5) upstream of all serving algorithms, executes parallel batches of 1,000 requests on a host-sized thread pool, and commits statistics per batch.".into(),
             parameters: vec![
                 param("user_independent_arrivals", "Preference-Independent Visit Arrivals", visit.user_independent_arrivals, "bool"),
                 param("default_days", "Simulation Horizon", visit.default_days, "days"),
-                param("default_daily_requests", "Default Daily Ad Requests", visit.default_daily_requests, "requests/day"),
+                param("default_slots_per_visit", "Ad Slots / Visitor", visit.default_slots_per_visit, "slots / visit"),
+                param("default_batch_size", "Parallel Batch Size", visit.default_batch_size, "requests / batch"),
+                param("default_daily_requests", "Default Weekday Ad Requests", visit.default_daily_requests, "requests/day"),
+                param("default_weekend_visit_drop_rate", "Weekend Visit Rate Drop", format!("-{:.0}% ({:.2}x on Sat/Sun)", visit.default_weekend_visit_drop_rate * 100.0, 1.0 - visit.default_weekend_visit_drop_rate), "rate"),
                 param("rng_stream", "Visit Arrival RNG Stream", format!("ChaCha8 Stream {}", visit.rng_stream), "stream"),
+                param("timestamp_rng_stream", "Monotonic Timestamp RNG Stream", format!("ChaCha8 Stream {}", visit.timestamp_rng_stream), "stream"),
                 param("default_seed", "Default Seed", visit.default_seed, "u64"),
             ],
             features: vec![
-                feat("Preference-Independent Visit Arrivals & Serving Boundary", "Samples visiting users uniformly on Stream 1 and sends only user_id to AdServingTarget::serve_ads(user_id), keeping AdServer decoupled from shopper preferences."),
-                feat("PST Diurnal Intraday Arrival Schedule", "Generates split-normal PST arrival timestamps peaking at 08:00 PST and tapering off around 18:00 PST when pacing-1 is active."),
-                feat("Dual Request & Target Quota Modes", "Supports natural visit request streams (600 req/day = 12k impressions/day at slate 20) or exact 30-day impression quotas."),
+                feat("Preference-Independent Visit Arrivals & Single-Slot Boundary", "Samples visiting users uniformly on Stream 1, produces 1 ad slot per visitor (accepting at most a single ad per request), and sends only user_id to AdServingTarget::serve_ads(user_id)."),
+                feat("Monotonic PST Diurnal Intraday Arrival Schedule", "Unconditionally generates monotonically non-decreasing split-normal PST visit timestamps (Stream 5, peaking at 08:00 PST and tapering off around 18:00 PST) upstream of and independent of any downstream ad-server algorithm."),
+                feat("Weekday/Weekend Seasonality (Jan 1–30, 2026 Calendar)", "Tracks calendar Weekday (Jan 1 = Thu; 22 weekdays, 8 weekend days) and lowers Saturday/Sunday visit volume by 25% in both natural mode (12,000 -> 9,000 req/day) and proportionally weighted target-quota mode."),
+                feat("Dual Request & Target Quota Modes", "Supports natural visit request streams (336k impressions over 30 days at 1 slot/visitor) or exact 30-day impression quotas with weekday/weekend weighting."),
                 feat("Standalone CLI Binary & Unreachable Quota Guard", "visit-generator CLI produces standalone JSON slates directly from marketplace users/categories and AdServer, and fails cleanly when budgets deplete."),
             ],
             gaps_and_simplifications: vec![
@@ -311,7 +317,7 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "world-generator".into(),
             stage: "World Generation".into(),
             source_files: vec!["world-generator/src/user_activity_oracle.rs".into()],
-            summary: "Assigns each shopper 5 unique preferred categories (Stream 3 + score_preference) and evaluates visitor clicks via selectable world models: world-model-v0 (binary 4% / 0%) or world-model-v1 (hierarchical static shifts + varying per-impression noise per retail group, category, and advertiser combo).".into(),
+            summary: "Assigns each shopper 5 unique preferred categories (Stream 3 + score_preference) and evaluates visitor clicks via selectable world models: world-model-v0 (binary 4% / 0%) or world-model-v1 (hierarchical static shifts + varying per-impression noise per retail group, category, and advertiser combo), with 20% lower CTR means on weekends.".into(),
             parameters: vec![
                 param("default_world_model", "Default World Model", oracle.default_world_model.as_str(), "model"),
                 param(
@@ -331,11 +337,12 @@ pub fn build_catalog() -> SimulatorCatalog {
                 param("world_model_rng_stream", "World Model v1 Param RNG Stream", format!("ChaCha8 Stream {}", oracle.world_model_rng_stream), "stream"),
                 param("max_click_probability", "Preferred-Category Base Click Probability", format!("{} ({:.1}%)", oracle.max_click_probability, max_ctr_pct), "probability"),
                 param("v1_non_preferred_base_ctr", "v1 Non-Preferred Base CTR", format!("{} ({:.2}%)", oracle.v1_non_preferred_base_ctr, oracle.v1_non_preferred_base_ctr * 100.0), "probability"),
+                param("default_weekend_ctr_drop_rate", "Weekend CTR Mean Drop", format!("-{:.0}% ({:.2}x on Sat/Sun)", oracle.default_weekend_ctr_drop_rate * 100.0, 1.0 - oracle.default_weekend_ctr_drop_rate), "rate"),
             ],
             features: vec![
                 feat("Unique Shopper Preferred Categories", "generate_user_preferences assigns 5 distinct preferred categories per shopper on Stream 3 with binary score_preference(profile, item)."),
-                feat("World Model v0 (Binary Category Oracle)", "Baseline click oracle evaluating visitor clicks on Stream 2 (4% on preferred categories, 0% otherwise) while remaining hidden from AdServer."),
-                feat("World Model v1 (Noisy Hierarchical Oracle)", "Injects seeded static logit CTR shifts and varying per-impression Gaussian logit noise per retail group, category, and (advertiser, category) combo on Stream 4 + Stream 2, with noisy non-zero background CTR on non-preferred categories."),
+                feat("World Model v0 (Binary Category Oracle)", "Baseline click oracle evaluating visitor clicks on Stream 2 (4% on preferred categories, 0% otherwise; reduced 20% on weekends) while remaining hidden from AdServer."),
+                feat("World Model v1 (Noisy Hierarchical Oracle)", "Injects seeded static logit CTR shifts and varying per-impression Gaussian logit noise per retail group, category, and (advertiser, category) combo on Stream 4 + Stream 2, with noisy non-zero background CTR and 20% lower CTR means on weekends."),
             ],
             gaps_and_simplifications: vec![
                 "User category preferences stay static over 30 days without price sensitivity, recency, or ad fatigue.".into(),
@@ -347,7 +354,7 @@ pub fn build_catalog() -> SimulatorCatalog {
             name: "Ad-Server & Campaign Budget Pool".into(),
             crate_name: "ad-server".into(),
             stage: "Ad Serving & Simulation".into(),
-            source_files: vec!["ad-server/src/lib.rs".into()],
+            source_files: vec!["ads-marketplace/ad-server/src/lib.rs".into()],
             summary: "Standalone ad-server module accepting user_id via serve_ads(user_id) to return a slate of ads from distinct funded campaigns with randomized $1,000-$10,000 budgets and O(1) retirement.".into(),
             parameters: vec![
                 param("campaigns_per_advertiser", "Campaigns / Advertiser", srv.campaigns_per_advertiser, "campaigns"),
@@ -389,14 +396,14 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "ad-server".into(),
             stage: "Ad Serving & Simulation".into(),
             source_files: vec![
-                "ad-server/src/retrieval.rs".into(),
-                "ad-server/src/bidding.rs".into(),
-                "ad-server/src/ranker.rs".into(),
-                "ad-server/src/strategy.rs".into(),
-                "ml/src/lib.rs".into(),
-                "ml/src/lbfgs.rs".into(),
-                "ml/src/model.rs".into(),
-                "ml/src/xgboost.rs".into(),
+                "ads-marketplace/ad-server/src/retrieval.rs".into(),
+                "ads-marketplace/ad-server/src/bidding.rs".into(),
+                "ads-marketplace/ad-server/src/ranker.rs".into(),
+                "ads-marketplace/ad-server/src/strategy.rs".into(),
+                "ads-marketplace/ml/src/lib.rs".into(),
+                "ads-marketplace/ml/src/lbfgs.rs".into(),
+                "ads-marketplace/ml/src/model.rs".into(),
+                "ads-marketplace/ml/src/xgboost.rs".into(),
             ],
             summary: "Explicit 5-axis ad-serving strategy pipeline combining Candidate Retrieval (Retrieve-V0), Budget Pacing (P0/P1/P2/pacing-1), Auction Bidding (bidding-basebid/bidding-autobid-v0), Candidate Scoring (S0–S3 + Score-R1 Parallel L-BFGS LR + Score-XGB XGBoost GBDT), and Slate Ranking (R1/R2/R3) on every simulation run.".into(),
             parameters: vec![
@@ -458,8 +465,8 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "simulation-analyzer".into(),
             stage: "Analysis & Visualization".into(),
             source_files: vec![
-                "simulation-analyzer/src/lib.rs".into(),
-                "simulation-analyzer/src/main.rs".into(),
+                "simulation/simulation-analyzer/src/lib.rs".into(),
+                "simulation/simulation-analyzer/src/main.rs".into(),
             ],
             summary: "Auto-analyzes any 30-day simulation report for budget depletion milestones, average & daily CTR, eCPM, campaign Gini concentration, category/advertiser rollups, and diagnostic findings.".into(),
             parameters: vec![
@@ -513,10 +520,10 @@ pub fn build_catalog() -> SimulatorCatalog {
             crate_name: "ads-simulator-dashboard".into(),
             stage: "Analysis & Visualization".into(),
             source_files: vec![
-                "dashboard/src/catalog.rs".into(),
-                "dashboard/src/server.rs".into(),
-                "dashboard/src/export.rs".into(),
-                "dashboard/src/main.rs".into(),
+                "simulation/dashboard/src/catalog.rs".into(),
+                "simulation/dashboard/src/server.rs".into(),
+                "simulation/dashboard/src/export.rs".into(),
+                "simulation/dashboard/src/main.rs".into(),
             ],
             summary: "Serves a zero-build interactive web dashboard and pure-Rust HTTP/1.1 API featuring the Component Interaction Flowchart, all 12 pieces, live Ad-Server R1 sampler, auto-analyzer panel, and offline static export.".into(),
             parameters: vec![
@@ -557,8 +564,8 @@ pub fn build_catalog() -> SimulatorCatalog {
         edge("advertiser-catalog", "ad-server", "500 funded CPC campaigns"),
         edge("visit-generator", "ad-server", "serve_ads(user_id) & record_impression"),
         edge("ad-server", "ads-ranker-r1", "eligible funded pool"),
-        edge("ads-ranker-r1", "ad-server", "20 distinct funded campaigns"),
-        edge("ad-server", "user-activity-oracle", "20-ad served slate"),
+        edge("ads-ranker-r1", "ad-server", "1 funded campaign (default slate_size 1)"),
+        edge("ad-server", "user-activity-oracle", "single-slot served ad"),
         edge("visit-generator", "user-activity-oracle", "visiting user_index"),
         edge("user-activity-oracle", "ad-server", "record_impression (click -> -CPC)"),
         edge("visit-generator", "delivery-click-engine", "delivered impressions & clicks"),
@@ -709,11 +716,15 @@ mod tests {
         assert_eq!(catalog.pieces.len(), 12);
         assert_eq!(catalog.summary_counts.pieces, 12);
         assert_eq!(catalog.summary_counts.crates, 7);
-        assert_eq!(catalog.summary_counts.r1_slate_size, 20);
+        assert_eq!(catalog.summary_counts.r1_slate_size, 1);
         assert!(catalog.pipeline_edges.len() >= 10);
         assert!(catalog.summary_counts.gaps_and_simplifications >= 3);
 
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
         let ids: HashSet<_> = catalog.pieces.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids.len(), 12);
 

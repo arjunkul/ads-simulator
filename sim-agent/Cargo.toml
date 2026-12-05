@@ -5,11 +5,11 @@ edition = "2024"
 rust-version = "1.88"
 
 [dependencies]
-ad-server = { path = "../ad-server" }
+ad-server = { path = "../ads-marketplace/ad-server" }
 ads-marketplace-simulation = { path = "../simulation" }
 world-generator = { path = "../world-generator" }
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-simulation-analyzer = { path = "../simulation-analyzer" }
+simulation-analyzer = { path = "../simulation/simulation-analyzer" }
 tempfile = "3"

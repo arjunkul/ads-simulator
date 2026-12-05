@@ -9,8 +9,9 @@ use sim_agent::{
     AgentConfig, BiddingStrategy, DEFAULT_BIDDING, DEFAULT_CPC_CENTS, DEFAULT_IMPRESSIONS,
     DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_OUTPUT_DIR,
     DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
-    DEFAULT_WORLD_MODEL, PacingStrategy, RankerStrategy, RetrievalStrategy, RunArtifacts,
-    ScoringStrategy, WorldModel, run_and_export,
+    DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
+    PacingStrategy, RankerStrategy, RetrievalStrategy, RunArtifacts, ScoringStrategy, WorldModel,
+    run_and_export,
 };
 
 #[derive(Debug, Parser)]
@@ -55,7 +56,7 @@ struct Args {
     #[arg(long, conflicts_with = "no_impression_target")]
     impressions: Option<u64>,
 
-    /// Disable the impression target and run 600 user-independent ad-server requests/day across 30 days.
+    /// Disable the impression target and run 12,000 weekday / 9,000 weekend ad-server requests/day across 30 days (1 slot/visitor).
     #[arg(long, default_value_t = false)]
     no_impression_target: bool,
 
@@ -86,6 +87,22 @@ struct Args {
     /// Click-oracle world model (world-model-v0/v0 or world-model-v1/v1).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
+
+    /// Fractional visit-rate drop on weekends (Saturday/Sunday) in [0.0, 1.0) (default 0.25 = 25% lower).
+    #[arg(long, default_value_t = DEFAULT_WEEKEND_VISIT_DROP_RATE)]
+    weekend_visit_drop_rate: f64,
+
+    /// Fractional CTR-mean drop on weekends (Saturday/Sunday) in [0.0, 1.0] (default 0.20 = 20% lower).
+    #[arg(long, default_value_t = DEFAULT_WEEKEND_CTR_DROP_RATE)]
+    weekend_ctr_drop_rate: f64,
+
+    /// Number of visitor requests executed in parallel per batch before updating statistics (default 1000; 1 = sequential).
+    #[arg(long, default_value_t = sim_agent::DEFAULT_BATCH_SIZE)]
+    batch_size: usize,
+
+    /// Optional worker thread pool size (omit to use host's maximum useful parallelism).
+    #[arg(long)]
+    threads: Option<usize>,
 }
 
 impl Args {
@@ -121,6 +138,10 @@ impl Args {
             bidding: self.bidding,
             slate_size: self.slate_size,
             world_model: self.world_model,
+            weekend_visit_drop_rate: self.weekend_visit_drop_rate,
+            weekend_ctr_drop_rate: self.weekend_ctr_drop_rate,
+            batch_size: self.batch_size,
+            threads: self.threads,
         }
     }
 }
