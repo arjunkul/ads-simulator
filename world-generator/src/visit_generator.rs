@@ -20,7 +20,7 @@ use crate::timestamp::{MonotonicPstTimestampStream, PstTimestamp, TIMESTAMP_RNG_
 use crate::user_activity_oracle::{
     CLICK_RNG_STREAM, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL, INTEREST_COUNT,
     MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle, UserPreferenceProfile,
-    WorldModel, WorldModelV1Params, generate_user_preferences,
+    WorldModel, WorldModelV1Params,
 };
 
 pub const DEFAULT_DAYS: usize = 30;
@@ -482,12 +482,19 @@ impl VisitGenerator {
         config: VisitGeneratorConfig,
     ) -> Result<Self, Error> {
         let pref_seed = config.preference_seed.unwrap_or(config.seed);
-        let profiles = generate_user_preferences(&user_ids, &category_ids, pref_seed)?;
+        let preference_model = crate::user_preferences::UserPreferenceModel::from_ids(
+            &user_ids,
+            &category_ids,
+            pref_seed,
+            config.world_model.default_preference_drift(),
+        )?;
         let v1_params = match config.world_model {
             WorldModel::V0 => None,
-            WorldModel::V1 => Some(WorldModelV1Params::from_category_ids(&category_ids, pref_seed)),
+            WorldModel::V1 | WorldModel::V2 => {
+                Some(WorldModelV1Params::from_category_ids(&category_ids, pref_seed))
+            }
         };
-        Self::with_preferences_and_v1_params(profiles, config, v1_params)
+        Self::with_preference_model_and_v1_params(preference_model, config, v1_params)
     }
 
     /// Construct a new [`VisitGenerator`] with caller-supplied [`UserPreferenceProfile`]s.
@@ -495,17 +502,24 @@ impl VisitGenerator {
         profiles: Vec<UserPreferenceProfile>,
         config: VisitGeneratorConfig,
     ) -> Result<Self, Error> {
-        Self::with_preferences_and_v1_params(profiles, config, None)
+        let pref_seed = config.preference_seed.unwrap_or(config.seed);
+        let preference_model = crate::user_preferences::UserPreferenceModel::new(
+            profiles,
+            Vec::new(),
+            pref_seed,
+            config.world_model.default_preference_drift(),
+        )?;
+        Self::with_preference_model_and_v1_params(preference_model, config, None)
     }
 
-    fn with_preferences_and_v1_params(
-        profiles: Vec<UserPreferenceProfile>,
+    fn with_preference_model_and_v1_params(
+        preference_model: crate::user_preferences::UserPreferenceModel,
         config: VisitGeneratorConfig,
         v1_params: Option<WorldModelV1Params>,
     ) -> Result<Self, Error> {
         validate_visit_config(&config)?;
-        let user_activity_oracle = UserActivityOracle::with_world_model(
-            profiles,
+        let user_activity_oracle = UserActivityOracle::with_preference_model(
+            preference_model,
             config.seed,
             config.max_click_probability,
             config.world_model,

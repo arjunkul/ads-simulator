@@ -7,14 +7,17 @@
 //!   `sample_pst_second_of_day`).
 //! - [`visit_generator`]: preference-independent shopper visit arrivals (`VisitGenerator`) driving
 //!   ad-server slot requests (`AdServingTarget`).
-//! - [`user_activity_oracle`]: visitor preferred categories (`UserPreferenceProfile`,
-//!   `score_preference`) and the click oracle (`UserActivityOracle`).
+//! - [`user_preferences`]: time-varying visitor preference model (`UserPreferenceModel`,
+//!   `UserPreferenceProfile`, `PreferenceDriftConfig`, `score_preference`) with 50% daily
+//!   perturbation probability.
+//! - [`user_activity_oracle`]: visitor click oracle (`UserActivityOracle`, `WorldModel::V0` / `V1`).
 
 pub mod marketplace;
 mod taxonomy;
 pub mod thread_pool;
 pub mod timestamp;
 pub mod user_activity_oracle;
+pub mod user_preferences;
 pub mod visit_generator;
 
 pub use marketplace::{
@@ -31,10 +34,15 @@ pub use timestamp::{
 };
 pub use user_activity_oracle::{
     CLICK_RNG_STREAM, ComboNoiseProfile, DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WORLD_MODEL,
-    INTEREST_COUNT, MAX_CLICK_PROBABILITY, PREFERENCE_RNG_STREAM, UserActivityOracle,
-    UserActivityOracleSpec, UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR,
+    MAX_CLICK_PROBABILITY, UserActivityOracle, UserActivityOracleSpec, V1_NON_PREFERRED_BASE_CTR,
     WORLD_MODEL_RNG_STREAM, WorldModel, WorldModelInfo, WorldModelV1Params,
-    generate_user_preferences, score_preference, user_activity_oracle_spec,
+    user_activity_oracle_spec,
+};
+pub use user_preferences::{
+    DEFAULT_DAILY_PERTURBATION_PROBABILITY, DEFAULT_PERTURBED_SLOTS_PER_USER,
+    DEFAULT_PERTURBED_USER_FRACTION, DailyPerturbationEvent, INTEREST_COUNT,
+    PREFERENCE_DRIFT_RNG_STREAM, PREFERENCE_RNG_STREAM, PreferenceDriftConfig,
+    UserPreferenceModel, UserPreferenceProfile, generate_user_preferences, score_preference,
 };
 pub use visit_generator::{
     AdServingTarget, BatchImpressionEvent, DEFAULT_BATCH_SIZE, DEFAULT_DAILY_REQUESTS,

@@ -84,7 +84,7 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_SLATE_SIZE)]
     slate_size: usize,
 
-    /// Click-oracle world model (world-model-v0/v0 or world-model-v1/v1).
+    /// Click-oracle world model (world-model-v0/v0, world-model-v1/v1, or world-model-v2/v2).
     #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
     world_model: WorldModel,
 

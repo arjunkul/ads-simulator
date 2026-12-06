@@ -27,12 +27,15 @@ pub use simulation::{
 };
 pub use world_generator::{
     BatchImpressionEvent, BatchThreadPool, CLICK_RNG_STREAM, ComboNoiseProfile,
-    DEFAULT_DAILY_REQUESTS, DEFAULT_SLOTS_PER_VISIT, DayGenerationStats, GeneratedImpression,
-    INTEREST_COUNT, MonotonicPstTimestampStream, PREFERENCE_RNG_STREAM, ParallelAdServingTarget,
-    TIMESTAMP_RNG_STREAM, UserActivityOracle, UserActivityOracleSpec, UserPreferenceProfile,
-    V1_NON_PREFERRED_BASE_CTR, VISIT_DEFAULT_SEED, VisitGenerator, VisitGeneratorConfig,
-    VisitGeneratorSpec, WORLD_MODEL_RNG_STREAM, Weekday, WorldModel, WorldModelInfo,
-    WorldModelV1Params, compute_daily_quotas, daily_requests_for_sim_day, default_thread_count,
+    DEFAULT_DAILY_PERTURBATION_PROBABILITY, DEFAULT_DAILY_REQUESTS,
+    DEFAULT_PERTURBED_SLOTS_PER_USER, DEFAULT_PERTURBED_USER_FRACTION, DEFAULT_SLOTS_PER_VISIT,
+    DailyPerturbationEvent, DayGenerationStats, GeneratedImpression, INTEREST_COUNT,
+    MonotonicPstTimestampStream, PREFERENCE_DRIFT_RNG_STREAM, PREFERENCE_RNG_STREAM,
+    ParallelAdServingTarget, PreferenceDriftConfig, TIMESTAMP_RNG_STREAM, UserActivityOracle,
+    UserActivityOracleSpec, UserPreferenceModel, UserPreferenceProfile, V1_NON_PREFERRED_BASE_CTR,
+    VISIT_DEFAULT_SEED, VisitGenerator, VisitGeneratorConfig, VisitGeneratorSpec,
+    WORLD_MODEL_RNG_STREAM, Weekday, WorldModel, WorldModelInfo, WorldModelV1Params,
+    compute_daily_quotas, daily_requests_for_sim_day, default_thread_count,
     generate_user_preferences, pst_second_from_quantile, score_preference,
     user_activity_oracle_spec, visit_generator_spec,
 };

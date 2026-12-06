@@ -264,9 +264,9 @@ impl MonotonicPstTimestampStream {
     pub fn new(day: usize, expected_visits: u64, seed: u64) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         rng.set_stream(TIMESTAMP_RNG_STREAM);
-        // Partition each day into an isolated 2^64-word region on Stream 5 so day-level
-        // timestamps are completely independent of prior days or downstream algorithm choices.
-        rng.set_word_pos((day as u128) << 64);
+        // Partition each day into an isolated 2^32-word region on Stream 5 (within ChaCha8's
+        // 68-bit word_pos space) so day-level timestamps are independent across all days.
+        rng.set_word_pos((day as u128) << 32);
         Self {
             day,
             remaining: expected_visits,
