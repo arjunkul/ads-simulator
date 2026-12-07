@@ -10,8 +10,8 @@ use sim_agent::{
     DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_OUTPUT_DIR,
     DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SEED, DEFAULT_SLATE_SIZE,
     DEFAULT_WEEKEND_CTR_DROP_RATE, DEFAULT_WEEKEND_VISIT_DROP_RATE, DEFAULT_WORLD_MODEL,
-    PacingStrategy, RankerStrategy, RetrievalStrategy, RunArtifacts, ScoringStrategy, WorldModel,
-    run_and_export,
+    PacingStrategy, RankerStrategy, RetrievalStrategy, RunArtifacts, RunProfile, ScoringStrategy,
+    WorldModel, run_and_export,
 };
 
 #[derive(Debug, Parser)]
@@ -20,6 +20,10 @@ use sim_agent::{
     about = "Run the 30-day CPC marketplace simulator with explicit 5-axis serving strategies"
 )]
 struct Args {
+    /// Named benchmark run profile preset (P1, P2, P3, P4, P5, or P6). Explicit flags override profile defaults.
+    #[arg(long)]
+    profile: Option<RunProfile>,
+
     /// Directory where simulation, analysis, and budget artifacts are written.
     #[arg(long, default_value = DEFAULT_OUTPUT_DIR)]
     output_dir: PathBuf,
@@ -36,23 +40,23 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_SEED)]
     seed: u64,
 
-    /// Optional fixed upfront 30-day budget for each campaign in USD cents (omit to randomize $1,000-$10,000).
+    /// Optional fixed upfront 30-day budget for each campaign in USD cents (omit to randomize).
     #[arg(long)]
     campaign_budget_cents: Option<u64>,
 
-    /// Minimum randomized campaign budget in USD cents (default $1,000.00).
-    #[arg(long, default_value_t = DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS)]
-    campaign_budget_min_cents: u64,
+    /// Minimum randomized campaign budget in USD cents (default $1,000.00, or $10,000.00 under --profile).
+    #[arg(long)]
+    campaign_budget_min_cents: Option<u64>,
 
-    /// Maximum randomized campaign budget in USD cents (default $10,000.00).
-    #[arg(long, default_value_t = DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS)]
-    campaign_budget_max_cents: u64,
+    /// Maximum randomized campaign budget in USD cents (default $10,000.00, or $100,000.00 under --profile).
+    #[arg(long)]
+    campaign_budget_max_cents: Option<u64>,
 
     /// Price of each click, in USD cents (must be positive).
     #[arg(long, alias = "base-bid-cents", default_value_t = DEFAULT_CPC_CENTS)]
     cpc_cents: u64,
 
-    /// Exact number of impressions to deliver across 30 days (defaults to 1000000 unless --no-impression-target is set).
+    /// Exact number of impressions to deliver across 30 days (defaults to 1,000,000, or 100,000,000 under --profile, unless --no-impression-target is set).
     #[arg(long, conflicts_with = "no_impression_target")]
     impressions: Option<u64>,
 
@@ -61,32 +65,32 @@ struct Args {
     no_impression_target: bool,
 
     /// Campaign retrieval strategy (Retrieve-V0/RT0).
-    #[arg(long, alias = "retrieval-strategy", default_value_t = DEFAULT_RETRIEVAL)]
-    retrieval: RetrievalStrategy,
+    #[arg(long, alias = "retrieval-strategy")]
+    retrieval: Option<RetrievalStrategy>,
 
     /// Ads-ranker strategy used by the ad-server (R1/Rank-Uniform, R2=bandit+eps-greedy, R3/Rank-Greedy).
-    #[arg(long, alias = "ranking-strategy", default_value_t = DEFAULT_RANKER)]
-    ranker: RankerStrategy,
+    #[arg(long, alias = "ranking-strategy")]
+    ranker: Option<RankerStrategy>,
 
-    /// Candidate scoring strategy (S0/Score-Uniform, S1=ucb1_ctr, S2=emp_ctr, S3=ecpm, Score-R1, Score-XGB, Score-Balanced; defaults from --ranker).
+    /// Candidate scoring strategy (S0/Score-Uniform, S1=ucb1_ctr, S2=emp_ctr, S3=ecpm, Score-R1, Score-XGB, Score-Balanced; defaults from --profile or --ranker).
     #[arg(long, alias = "scoring-strategy")]
     scoring: Option<ScoringStrategy>,
 
     /// Budget pacing strategy (P0/none, P1=even_daily, P2=smooth_prob, pacing-1).
-    #[arg(long, default_value_t = DEFAULT_PACING)]
-    pacing: PacingStrategy,
+    #[arg(long)]
+    pacing: Option<PacingStrategy>,
 
     /// Bidding strategy (bidding-basebid/B0, bidding-autobid-v0/B1).
-    #[arg(long, default_value_t = DEFAULT_BIDDING)]
-    bidding: BiddingStrategy,
+    #[arg(long)]
+    bidding: Option<BiddingStrategy>,
 
-    /// Maximum distinct funded campaigns returned per ad-server request.
-    #[arg(long, default_value_t = DEFAULT_SLATE_SIZE)]
-    slate_size: usize,
+    /// Maximum distinct funded campaigns returned per ad-server request (default 1).
+    #[arg(long)]
+    slate_size: Option<usize>,
 
     /// Click-oracle world model (world-model-v0/v0, world-model-v1/v1, or world-model-v2/v2).
-    #[arg(long, default_value_t = DEFAULT_WORLD_MODEL)]
-    world_model: WorldModel,
+    #[arg(long)]
+    world_model: Option<WorldModel>,
 
     /// Fractional visit-rate drop on weekends (Saturday/Sunday) in [0.0, 1.0) (default 0.25 = 25% lower).
     #[arg(long, default_value_t = DEFAULT_WEEKEND_VISIT_DROP_RATE)]
@@ -109,35 +113,61 @@ impl Args {
     fn resolve_impressions(&self) -> Option<u64> {
         if self.no_impression_target {
             None
+        } else if let Some(impressions) = self.impressions {
+            Some(impressions)
+        } else if let Some(profile) = self.profile {
+            profile.to_agent_config().impressions
         } else {
-            Some(self.impressions.unwrap_or(DEFAULT_IMPRESSIONS))
+            Some(DEFAULT_IMPRESSIONS)
         }
     }
 
-    fn resolve_scoring(&self) -> ScoringStrategy {
-        self.scoring
-            .unwrap_or_else(|| self.ranker.default_scoring())
-    }
-
     fn into_agent_config(&self) -> AgentConfig {
+        let base = match self.profile {
+            Some(profile) => profile.to_agent_config(),
+            None => AgentConfig {
+                retrieval: DEFAULT_RETRIEVAL,
+                ranker: DEFAULT_RANKER,
+                scoring: DEFAULT_RANKER.default_scoring(),
+                pacing: DEFAULT_PACING,
+                bidding: DEFAULT_BIDDING,
+                slate_size: DEFAULT_SLATE_SIZE,
+                world_model: DEFAULT_WORLD_MODEL,
+                campaign_budget_min_cents: DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS,
+                campaign_budget_max_cents: DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS,
+                ..AgentConfig::default()
+            },
+        };
+
+        let ranker = self.ranker.unwrap_or(base.ranker);
+        let scoring = match self.scoring {
+            Some(scoring) => scoring,
+            None if self.ranker.is_some() => ranker.default_scoring(),
+            None => base.scoring,
+        };
+
         AgentConfig {
             marketplace_path: self.marketplace.clone(),
             marketplace_seed: self
                 .marketplace_seed
                 .unwrap_or_else(|| self.seed.cast_signed()),
             sim_seed: self.seed,
-            campaign_budget_cents: self.campaign_budget_cents,
-            campaign_budget_min_cents: self.campaign_budget_min_cents,
-            campaign_budget_max_cents: self.campaign_budget_max_cents,
+            campaign_budget_cents: self.campaign_budget_cents.or(base.campaign_budget_cents),
+            campaign_budget_min_cents: self
+                .campaign_budget_min_cents
+                .unwrap_or(base.campaign_budget_min_cents),
+            campaign_budget_max_cents: self
+                .campaign_budget_max_cents
+                .unwrap_or(base.campaign_budget_max_cents),
             cpc_cents: self.cpc_cents,
             impressions: self.resolve_impressions(),
-            retrieval: self.retrieval,
-            ranker: self.ranker,
-            scoring: self.resolve_scoring(),
-            pacing: self.pacing,
-            bidding: self.bidding,
-            slate_size: self.slate_size,
-            world_model: self.world_model,
+            retrieval: self.retrieval.unwrap_or(base.retrieval),
+            ranker,
+            scoring,
+            pacing: self.pacing.unwrap_or(base.pacing),
+            bidding: self.bidding.unwrap_or(base.bidding),
+            slate_size: self.slate_size.unwrap_or(base.slate_size),
+            world_model: self.world_model.unwrap_or(base.world_model),
             weekend_visit_drop_rate: self.weekend_visit_drop_rate,
             weekend_ctr_drop_rate: self.weekend_ctr_drop_rate,
             batch_size: self.batch_size,
@@ -152,7 +182,7 @@ fn main() -> ExitCode {
 
     match run_and_export(&config, &args.output_dir) {
         Ok(artifacts) => {
-            print_summary(&config, &artifacts);
+            print_summary(args.profile, &config, &artifacts);
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -162,7 +192,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn print_summary(config: &AgentConfig, artifacts: &RunArtifacts) {
+fn print_summary(profile: Option<RunProfile>, config: &AgentConfig, artifacts: &RunArtifacts) {
     let ts = &artifacts.result.timeseries;
     let s = &ts.summary;
     let analysis = &artifacts.result.analysis;
@@ -192,6 +222,9 @@ fn print_summary(config: &AgentConfig, artifacts: &RunArtifacts) {
     };
 
     println!("sim-agent 30-day simulation complete");
+    if let Some(profile) = profile {
+        println!("  Profile     : {}", profile.name());
+    }
     println!("  Marketplace : {marketplace_desc}");
     println!("  Strategy    : {}", ts.strategy);
     println!(
@@ -279,10 +312,12 @@ mod tests {
 
     use clap::Parser;
     use sim_agent::{
-        BiddingStrategy, DEFAULT_BIDDING, DEFAULT_CPC_CENTS, DEFAULT_IMPRESSIONS,
-        DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS, DEFAULT_OUTPUT_DIR,
-        DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SCORING, DEFAULT_SEED,
-        DEFAULT_SLATE_SIZE, PacingStrategy, RankerStrategy, RetrievalStrategy, ScoringStrategy,
+        BENCHMARK_IMPRESSIONS, BENCHMARK_MAX_CAMPAIGN_BUDGET_CENTS,
+        BENCHMARK_MIN_CAMPAIGN_BUDGET_CENTS, BiddingStrategy, DEFAULT_BIDDING, DEFAULT_CPC_CENTS,
+        DEFAULT_IMPRESSIONS, DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS, DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS,
+        DEFAULT_OUTPUT_DIR, DEFAULT_PACING, DEFAULT_RANKER, DEFAULT_RETRIEVAL, DEFAULT_SCORING,
+        DEFAULT_SEED, DEFAULT_SLATE_SIZE, DEFAULT_WORLD_MODEL, PacingStrategy, RankerStrategy,
+        RetrievalStrategy, RunProfile, ScoringStrategy, WorldModel,
     };
 
     use crate::Args;
@@ -290,28 +325,24 @@ mod tests {
     #[test]
     fn cli_defaults_match_contract() {
         let args = Args::try_parse_from(["sim-agent"]).unwrap();
+        assert_eq!(args.profile, None);
         assert_eq!(args.output_dir, PathBuf::from(DEFAULT_OUTPUT_DIR));
         assert_eq!(args.marketplace, None);
         assert_eq!(args.marketplace_seed, None);
         assert_eq!(args.seed, DEFAULT_SEED);
         assert_eq!(args.campaign_budget_cents, None);
-        assert_eq!(
-            args.campaign_budget_min_cents,
-            DEFAULT_MIN_CAMPAIGN_BUDGET_CENTS
-        );
-        assert_eq!(
-            args.campaign_budget_max_cents,
-            DEFAULT_MAX_CAMPAIGN_BUDGET_CENTS
-        );
+        assert_eq!(args.campaign_budget_min_cents, None);
+        assert_eq!(args.campaign_budget_max_cents, None);
         assert_eq!(args.cpc_cents, DEFAULT_CPC_CENTS);
         assert_eq!(args.impressions, None);
         assert!(!args.no_impression_target);
-        assert_eq!(args.retrieval, DEFAULT_RETRIEVAL);
-        assert_eq!(args.ranker, DEFAULT_RANKER);
+        assert_eq!(args.retrieval, None);
+        assert_eq!(args.ranker, None);
         assert_eq!(args.scoring, None);
-        assert_eq!(args.pacing, DEFAULT_PACING);
-        assert_eq!(args.bidding, DEFAULT_BIDDING);
-        assert_eq!(args.slate_size, DEFAULT_SLATE_SIZE);
+        assert_eq!(args.pacing, None);
+        assert_eq!(args.bidding, None);
+        assert_eq!(args.slate_size, None);
+        assert_eq!(args.world_model, None);
         assert_eq!(args.resolve_impressions(), Some(DEFAULT_IMPRESSIONS));
 
         let cfg = args.into_agent_config();
@@ -333,6 +364,7 @@ mod tests {
         assert_eq!(cfg.pacing, DEFAULT_PACING);
         assert_eq!(cfg.bidding, DEFAULT_BIDDING);
         assert_eq!(cfg.slate_size, DEFAULT_SLATE_SIZE);
+        assert_eq!(cfg.world_model, DEFAULT_WORLD_MODEL);
 
         // Selecting R2 without --scoring resolves to S1 (Online UCB1 CTR).
         let r2_default = Args::try_parse_from(["sim-agent", "--ranker", "R2"])
@@ -365,6 +397,86 @@ mod tests {
         assert_eq!(custom.scoring, ScoringStrategy::S2);
         assert_eq!(custom.pacing, PacingStrategy::Pacing1);
         assert_eq!(custom.bidding, BiddingStrategy::AutobidV0);
+    }
+
+    #[test]
+    fn cli_profile_p5_and_overrides() {
+        let p5 = Args::try_parse_from(["sim-agent", "--profile", "P5"])
+            .unwrap()
+            .into_agent_config();
+        assert_eq!(p5.retrieval, RetrievalStrategy::RetrieveV0);
+        assert_eq!(p5.ranker, RankerStrategy::R3);
+        assert_eq!(p5.scoring, ScoringStrategy::ScoreR1);
+        assert_eq!(p5.pacing, PacingStrategy::Pacing1);
+        assert_eq!(p5.bidding, BiddingStrategy::AutobidV0);
+        assert_eq!(p5.world_model, WorldModel::V2);
+        assert_eq!(p5.slate_size, 1);
+        assert_eq!(p5.impressions, Some(BENCHMARK_IMPRESSIONS));
+        assert_eq!(
+            p5.campaign_budget_min_cents,
+            BENCHMARK_MIN_CAMPAIGN_BUDGET_CENTS
+        );
+        assert_eq!(
+            p5.campaign_budget_max_cents,
+            BENCHMARK_MAX_CAMPAIGN_BUDGET_CENTS
+        );
+
+        let p5_override = Args::try_parse_from([
+            "sim-agent",
+            "--profile",
+            "p5",
+            "--impressions",
+            "50000",
+            "--seed",
+            "99",
+        ])
+        .unwrap();
+        assert_eq!(p5_override.profile, Some(RunProfile::P5));
+        let cfg = p5_override.into_agent_config();
+        assert_eq!(cfg.world_model, WorldModel::V2);
+        assert_eq!(cfg.scoring, ScoringStrategy::ScoreR1);
+        assert_eq!(cfg.impressions, Some(50_000));
+        assert_eq!(cfg.sim_seed, 99);
+    }
+
+    #[test]
+    fn cli_profile_p6_and_overrides() {
+        let p6 = Args::try_parse_from(["sim-agent", "--profile", "P6"])
+            .unwrap()
+            .into_agent_config();
+        assert_eq!(p6.retrieval, RetrievalStrategy::RetrieveV0);
+        assert_eq!(p6.ranker, RankerStrategy::R3);
+        assert_eq!(p6.scoring, ScoringStrategy::ScoreBalanced);
+        assert_eq!(p6.pacing, PacingStrategy::Pacing1);
+        assert_eq!(p6.bidding, BiddingStrategy::AutobidV0);
+        assert_eq!(p6.world_model, WorldModel::V1);
+        assert_eq!(p6.slate_size, 1);
+        assert_eq!(p6.impressions, Some(BENCHMARK_IMPRESSIONS));
+        assert_eq!(
+            p6.campaign_budget_min_cents,
+            BENCHMARK_MIN_CAMPAIGN_BUDGET_CENTS
+        );
+        assert_eq!(
+            p6.campaign_budget_max_cents,
+            BENCHMARK_MAX_CAMPAIGN_BUDGET_CENTS
+        );
+
+        let p6_override = Args::try_parse_from([
+            "sim-agent",
+            "--profile",
+            "p6",
+            "--impressions",
+            "25000",
+            "--seed",
+            "7",
+        ])
+        .unwrap();
+        assert_eq!(p6_override.profile, Some(RunProfile::P6));
+        let cfg = p6_override.into_agent_config();
+        assert_eq!(cfg.world_model, WorldModel::V1);
+        assert_eq!(cfg.scoring, ScoringStrategy::ScoreBalanced);
+        assert_eq!(cfg.impressions, Some(25_000));
+        assert_eq!(cfg.sim_seed, 7);
     }
 
     #[test]

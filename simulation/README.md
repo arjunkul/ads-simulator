@@ -9,6 +9,23 @@ Runs a seeded 30-day click-only CPC simulation with an explicit 5-axis ad-servin
 5. **Ranking (`--ranker` / `--ranking-strategy`)**: `R1` (`Rank-Uniform`), `R2` (Bandit Top-K + 10% ε-greedy), `R3` (`Rank-Greedy`). Defaults to `slate_size = 1` (single ad per request), matching `world-generator`'s `VisitGenerator` which produces 1 slot per visitor (`DEFAULT_SLOTS_PER_VISIT = 1`, `12,000` natural requests/day).
 6. **World Model (`--world-model`)**: `world-model-v0` (`v0`, binary 4% preferred / 0% non-preferred baseline), `world-model-v1` (`v1`, noisy hierarchical logit oracle injecting static CTR shifts and varying per-impression Gaussian noise per retail group, category, and advertiser combo, with noisy non-preferred background CTR), or `world-model-v2` (`v2`, `world-model-v1` plus time-varying daily user preference drift with a 50% daily chance of perturbing the shopper preference distribution).
 
+## Benchmark Run Profiles (`sim-agent --profile`)
+
+All named profiles run 100M impressions (`slate_size = 1`, `Retrieve-V0`, randomized campaign budgets `$10k–$100k`):
+
+| Profile | World Model | Ranking | Scoring | Pacing | Bidding |
+|---|---|---|---|---|---|
+| `P1` | `world-model-v0` | `R1` | `S0` | `P0` | `bidding-basebid` |
+| `P2` | `world-model-v0` | `R2` | `S1` | `P0` | `bidding-basebid` |
+| `P3` | `world-model-v0` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
+| `P4` | `world-model-v1` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
+| `P5` | `world-model-v2` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
+| `P6` | `world-model-v1` | `R3` | `Score-Balanced` (`S6`) | `pacing-1` | `bidding-autobid-v0` |
+
+```bash
+cargo run --release -p sim-agent -- --profile P5 --output-dir output/p5
+```
+
 ## Run
 
 ```bash

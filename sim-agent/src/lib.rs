@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod plot;
+pub mod profiles;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +24,10 @@ pub use agent::{
     run_and_export, run_simulation, timeseries_from_owned_report,
 };
 pub use plot::render_budget_svg;
+pub use profiles::{
+    BENCHMARK_IMPRESSIONS, BENCHMARK_MAX_CAMPAIGN_BUDGET_CENTS,
+    BENCHMARK_MIN_CAMPAIGN_BUDGET_CENTS, RunProfile,
+};
 pub use simulation_analyzer::{SimulationAnalysis, analyze_report, render_text_summary};
 pub use world_generator::{Weekday, WorldModel};
 
@@ -91,6 +96,7 @@ pub fn sim_agent_spec() -> SimAgentSpec {
             ANALYSIS_JSON_FILENAME.into(),
         ],
         cli_flags: vec![
+            "--profile".into(),
             "--output-dir".into(),
             "--marketplace".into(),
             "--marketplace-seed".into(),
@@ -175,7 +181,7 @@ mod tests {
                 ANALYSIS_JSON_FILENAME,
             ]
         );
-        assert_eq!(spec.cli_flags.len(), 17);
+        assert_eq!(spec.cli_flags.len(), 18);
         assert_eq!(spec.ledger_invariants.len(), 5);
         assert_eq!(spec.plot_panels.len(), 3);
 
