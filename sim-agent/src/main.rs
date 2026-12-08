@@ -449,7 +449,7 @@ mod tests {
         assert_eq!(p6.scoring, ScoringStrategy::ScoreBalanced);
         assert_eq!(p6.pacing, PacingStrategy::Pacing1);
         assert_eq!(p6.bidding, BiddingStrategy::AutobidV0);
-        assert_eq!(p6.world_model, WorldModel::V1);
+        assert_eq!(p6.world_model, WorldModel::V2);
         assert_eq!(p6.slate_size, 1);
         assert_eq!(p6.impressions, Some(BENCHMARK_IMPRESSIONS));
         assert_eq!(
@@ -473,7 +473,7 @@ mod tests {
         .unwrap();
         assert_eq!(p6_override.profile, Some(RunProfile::P6));
         let cfg = p6_override.into_agent_config();
-        assert_eq!(cfg.world_model, WorldModel::V1);
+        assert_eq!(cfg.world_model, WorldModel::V2);
         assert_eq!(cfg.scoring, ScoringStrategy::ScoreBalanced);
         assert_eq!(cfg.impressions, Some(25_000));
         assert_eq!(cfg.sim_seed, 7);

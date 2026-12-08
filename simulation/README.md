@@ -20,7 +20,7 @@ All named profiles run 100M impressions (`slate_size = 1`, `Retrieve-V0`, random
 | `P3` | `world-model-v0` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
 | `P4` | `world-model-v1` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
 | `P5` | `world-model-v2` | `R3` | `Score-R1` | `pacing-1` | `bidding-autobid-v0` |
-| `P6` | `world-model-v1` | `R3` | `Score-Balanced` (`S6`) | `pacing-1` | `bidding-autobid-v0` |
+| `P6` | `world-model-v2` | `R3` | `Score-Balanced` (`S6`) | `pacing-1` | `bidding-autobid-v0` |
 
 ```bash
 cargo run --release -p sim-agent -- --profile P5 --output-dir output/p5

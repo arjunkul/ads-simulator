@@ -40,7 +40,7 @@ pub enum RunProfile {
     /// P5: Personalized `Score-R1` LR + `pacing-1` + `bidding-autobid-v0` on `world-model-v2` (daily preference drift).
     #[serde(rename = "P5", alias = "p5")]
     P5,
-    /// P6: Personalized 50-50 balanced negative-subsampling `Score-Balanced` (`S6`) LR + `pacing-1` + `bidding-autobid-v0` on `world-model-v1`.
+    /// P6: Personalized 50-50 balanced negative-subsampling `Score-Balanced` (`S6`) LR + `pacing-1` + `bidding-autobid-v0` on `world-model-v2` (daily preference drift).
     #[serde(rename = "P6", alias = "p6")]
     P6,
 }
@@ -78,7 +78,7 @@ impl RunProfile {
             Self::P3 => "P3 · R3/Score-R1/pacing-1/autobid (WM-v0)",
             Self::P4 => "P4 · R3/Score-R1/pacing-1/autobid (WM-v1)",
             Self::P5 => "P5 · R3/Score-R1/pacing-1/autobid (WM-v2)",
-            Self::P6 => "P6 · R3/Score-Balanced/pacing-1/autobid (WM-v1)",
+            Self::P6 => "P6 · R3/Score-Balanced/pacing-1/autobid (WM-v2)",
         }
     }
 
@@ -101,7 +101,7 @@ impl RunProfile {
                 "Personalized Score-R1 L-BFGS LR with Greedy Top-K, 24h PST linear pacing, and eCPM autobidding on drifting noisy world-model-v2 (100M impressions)"
             }
             Self::P6 => {
-                "Personalized Score-Balanced (S6) 50-50 negative-subsampled L-BFGS LR with Greedy Top-K, 24h PST linear pacing, and eCPM autobidding on noisy hierarchical world-model-v1 (100M impressions)"
+                "Personalized Score-Balanced (S6) 50-50 negative-subsampled L-BFGS LR with Greedy Top-K, 24h PST linear pacing, and eCPM autobidding on drifting noisy world-model-v2 (100M impressions)"
             }
         }
     }
@@ -164,7 +164,7 @@ impl RunProfile {
                 scoring: ScoringStrategy::ScoreBalanced,
                 pacing: PacingStrategy::Pacing1,
                 bidding: BiddingStrategy::AutobidV0,
-                world_model: WorldModel::V1,
+                world_model: WorldModel::V2,
                 ..base
             },
         }
@@ -261,14 +261,14 @@ mod tests {
     }
 
     #[test]
-    fn p6_matches_p4_except_score_balanced() {
-        let p4 = RunProfile::P4.to_agent_config();
+    fn p6_matches_p5_except_score_balanced() {
+        let p5 = RunProfile::P5.to_agent_config();
         let p6 = RunProfile::P6.to_agent_config();
 
-        assert_eq!(p4.scoring, ScoringStrategy::ScoreR1);
+        assert_eq!(p5.scoring, ScoringStrategy::ScoreR1);
         assert_eq!(p6.scoring, ScoringStrategy::ScoreBalanced);
 
-        assert_eq!(p6.world_model, WorldModel::V1);
+        assert_eq!(p6.world_model, WorldModel::V2);
         assert_eq!(p6.retrieval, RetrievalStrategy::RetrieveV0);
         assert_eq!(p6.ranker, RankerStrategy::R3);
         assert_eq!(p6.pacing, PacingStrategy::Pacing1);
@@ -284,8 +284,8 @@ mod tests {
             BENCHMARK_MAX_CAMPAIGN_BUDGET_CENTS
         );
 
-        let mut p4_with_s6 = p4;
-        p4_with_s6.scoring = ScoringStrategy::ScoreBalanced;
-        assert_eq!(p6, p4_with_s6);
+        let mut p5_with_s6 = p5;
+        p5_with_s6.scoring = ScoringStrategy::ScoreBalanced;
+        assert_eq!(p6, p5_with_s6);
     }
 }
